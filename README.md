@@ -43,7 +43,15 @@ This fork:
 `recording_length` and waited a whole `recording_interval` before starting again
 (up to 10 minutes of silence per hour). This fork rotates segments back-to-back:
 the next segment starts immediately, `SEGMENT_OVERLAP_MS` before the previous one
-ends, and only the segment length remains a setting.
+ends, and only the segment length remains a setting (1 minute to 2 hours).
+
+### 3b. Automatic cleanup
+
+Recordings are deleted once they are older than the retention window (default
+**7 days**, selectable in Settings: 1, 3, 7, 14, 30, 90 days). Cleanup runs after
+every finished segment and once whenever the service (re)starts, so shortening
+the window applies immediately instead of waiting for the next segment. There is
+no hidden file-count limit: cleanup is driven entirely by the setting you can see.
 
 ### 4. Reliability against OEM battery managers (dontkillmyapp.com)
 
@@ -60,7 +68,8 @@ autostart screen. This fork adds:
   screen when the device exposes one, falling back to the device's page on
   dontkillmyapp.com;
 * a `PARTIAL_WAKE_LOCK` held only while recording, so the CPU does not sleep
-  mid-segment.
+  mid-segment. The `WAKE_LOCK` permission is declared — without it the request
+  throws `SecurityException` and the lock is silently never held.
 
 ### 5. Crash and data-safety fixes
 
@@ -70,7 +79,7 @@ autostart screen. This fork adds:
   null-safe, and the `getAllNetworkInfo()`-era provider checks are gone.
 * Uploads no longer delete the recording on failure: the local file is removed
   only after a successful response, so a dead endpoint no longer destroys data.
-* Disk usage is bounded (`MAX_STORED_FILES`); `WRITE_EXTERNAL_STORAGE` and the
+* Disk usage is bounded by the retention window; `WRITE_EXTERNAL_STORAGE` and the
   app-private directory make it unnecessary.
 * Fixed file naming: the timestamp used to be written as `.3gpp` regardless of
   format, so Opus recordings were unplayable.

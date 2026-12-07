@@ -25,7 +25,6 @@ import me.zhanghai.compose.preference.ListPreferenceType
 import me.zhanghai.compose.preference.ProvidePreferenceLocals
 import me.zhanghai.compose.preference.listPreference
 import me.zhanghai.compose.preference.preference
-import me.zhanghai.compose.preference.sliderPreference
 import me.zhanghai.compose.preference.switchPreference
 import me.zhanghai.compose.preference.textFieldPreference
 
@@ -57,8 +56,9 @@ class UI {
     }
 
     /**
-     * Settings are stored in the default SharedPreferences and re-read by
-     * [AudioRecorderService] on every segment, so changes need no restart.
+     * Settings live in the default SharedPreferences. The service re-reads them on
+     * every command and on every segment, so segment length applies from the next
+     * segment and retention applies immediately — no app restart.
      * https://github.com/zhanghai/ComposePreference
      */
     @Composable
@@ -75,25 +75,32 @@ class UI {
                     title = { Text(text = "Enable recording") },
                     summary = { Text(text = if (it) "On" else "Off") }
                 )
-                sliderPreference(
-                    key = "recording_length",
-                    defaultValue = Constants.RECORDING_LENGTH,
+                listPreference(
+                    key = Constants.PREF_SEGMENT_MINUTES,
+                    defaultValue = Constants.DEFAULT_SEGMENT_MINUTES,
+                    values = Constants.SEGMENT_MINUTES_CHOICES,
                     title = { Text(text = "Segment length") },
-                    valueRange = 0.5f..5f,
-                    valueSteps = 8,
-                    summary = { Text(text = "Minutes") },
-                    valueText = { Text(text = "%.1f".format(it)) }
+                    summary = { Text(text = Constants.segmentLabel(it)) },
+                    type = ListPreferenceType.DROPDOWN_MENU
                 )
                 listPreference(
-                    key = "media_format",
+                    key = Constants.PREF_MEDIA_FORMAT,
                     defaultValue = Constants.MEDIA_FORMAT,
                     values = listOf("opus", "mp4", "3gpp"),
                     title = { Text(text = "Media format") },
                     summary = { Text(text = it) },
                     type = ListPreferenceType.DROPDOWN_MENU
                 )
+                listPreference(
+                    key = Constants.PREF_RETENTION_DAYS,
+                    defaultValue = Constants.DEFAULT_RETENTION_DAYS,
+                    values = Constants.RETENTION_DAYS_CHOICES,
+                    title = { Text(text = "Delete recordings after") },
+                    summary = { Text(text = Constants.retentionLabel(it)) },
+                    type = ListPreferenceType.DROPDOWN_MENU
+                )
                 textFieldPreference(
-                    key = "api_endpoint",
+                    key = Constants.PREF_API_ENDPOINT,
                     defaultValue = Constants.API_URL,
                     title = { Text(text = "Upload endpoint") },
                     textToValue = { it },

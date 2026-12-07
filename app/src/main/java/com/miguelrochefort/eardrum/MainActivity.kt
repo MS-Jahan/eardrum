@@ -42,8 +42,14 @@ class MainActivity : ComponentActivity() {
                     stopRecorderService()
                 }
             }
-            // Other keys (segment length, format, endpoint) are read by the service
-            // on every segment, so they need no restart.
+            // Segment length, retention, format and endpoint are read by the service
+            // itself: length on the next segment, retention immediately. Poke it so a
+            // shortened retention window is applied now instead of at the next segment.
+            if (key == Constants.PREF_SEGMENT_MINUTES ||
+                key == Constants.PREF_RETENTION_DAYS
+            ) {
+                if (enableRecording) startRecorderService()
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,7 +92,7 @@ class MainActivity : ComponentActivity() {
     private fun requiredRuntimePermissions(): List<String> = buildList {
         add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
-        if (sharedPreferences?.getString("api_endpoint", Constants.API_URL).isNullOrBlank().not()) {
+        if (sharedPreferences?.getString(Constants.PREF_API_ENDPOINT, Constants.API_URL).isNullOrBlank().not()) {
             // Location is metadata that only matters for uploads.
             add(Manifest.permission.ACCESS_COARSE_LOCATION)
             add(Manifest.permission.ACCESS_FINE_LOCATION)

@@ -84,7 +84,6 @@ class AudioRecorderService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        if (!promoteToForeground()) return
 
         thread = HandlerThread("eardrum-recorder").also { it.start() }
         handler = Handler(thread.looper)
@@ -104,7 +103,14 @@ class AudioRecorderService : Service() {
             }
         }
 
-        segmentLengthMs = segmentLengthMillis()
+        // Promote before touching settings: applySettings() posts to the handler, and on
+        // Android 14+ a restart from the background is refused here. Nothing may assume
+        // the service is running past this point.
+        if (!promoteToForeground()) return START_NOT_STICKY
+
+        // Settings are re-read on every command, so a change pushed from the activity
+        // (segment length, retention) is in force immediately.
+        applySettings()
         startIfNeeded()
         // START_STICKY: if the OS kills the process it restarts the service with a
         // null intent, and we resume with whatever settings are in effect.
@@ -128,12 +134,26 @@ class AudioRecorderService : Service() {
 
     private fun startIfNeeded() {
         if (isRecording) return
-        acquireWakeLock()
         registerLocationUpdates()
         handler.post {
             startSegment()
             scheduleRotation()
         }
+    }
+
+    /**
+     * Re-applies the current settings to the running service. Called on every
+     * [onStartCommand], so the activity can push a change through without a restart.
+     */
+    private fun applySettings() {
+        segmentLengthMs = segmentLengthMillis(
+            prefs.getInt(Constants.PREF_SEGMENT_MINUTES, Constants.DEFAULT_SEGMENT_MINUTES)
+        )
+        // Re-arm the wake lock against the current segment length; the old timeout was
+        // sized for the length in force when this segment began.
+        releaseWakeLock()
+        acquireWakeLock(segmentLengthMs + WAKE_LOCK_SLACK_MS)
+        handler.post { pruneOldRecords() }
     }
 
     private fun scheduleRotation() {
@@ -157,7 +177,7 @@ class AudioRecorderService : Service() {
             return
         }
 
-        val format = prefs.getString(PREF_MEDIA_FORMAT, Constants.MEDIA_FORMAT) ?: Constants.MEDIA_FORMAT
+        val format = prefs.getString(Constants.PREF_MEDIA_FORMAT, Constants.MEDIA_FORMAT) ?: Constants.MEDIA_FORMAT
         val candidate = newRecorder()
         try {
             candidate.setAudioSource(MediaRecorder.AudioSource.MIC)
@@ -194,7 +214,7 @@ class AudioRecorderService : Service() {
             candidate.release()
             // One retry with the format every device supports.
             if (format != "3gpp") {
-                prefs.edit().putString(PREF_MEDIA_FORMAT, "3gpp").apply()
+                prefs.edit().putString(Constants.PREF_MEDIA_FORMAT, "3gpp").apply()
                 startSegment()
             } else {
                 stopSelf()
@@ -233,12 +253,6 @@ class AudioRecorderService : Service() {
     private fun newRecorder(): MediaRecorder =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else MediaRecorder()
 
-    private fun segmentLengthMillis(): Long {
-        val minutes = prefs.getFloat(PREF_RECORDING_LENGTH, Constants.RECORDING_LENGTH)
-            .coerceAtLeast(Constants.MIN_SEGMENT_MINUTES)
-        return TimeUnit.MINUTES.toMillis(minutes.toLong().coerceAtLeast(1))
-    }
-
     private fun newFilePath(): String =
         File(getExternalFilesDir(null), "${timeStamp()}.${extensionFor(mediaString)}").absolutePath
 
@@ -253,7 +267,7 @@ class AudioRecorderService : Service() {
     // ------------------------------------------------------------------ upload / retention
 
     private fun onSegmentFinished(path: String) {
-        val endpoint = prefs.getString(PREF_API_ENDPOINT, Constants.API_URL).orEmpty()
+        val endpoint = prefs.getString(Constants.PREF_API_ENDPOINT, Constants.API_URL).orEmpty()
         val file = File(path)
         if (!file.exists() || file.length() == 0L) {
             file.delete()
@@ -307,12 +321,27 @@ class AudioRecorderService : Service() {
         }
     }
 
-    /** Keeps disk usage bounded when uploads are off or failing. */
+    /**
+     * Enforces retention: deletes recordings older than the configured window, plus
+     * the [Constants.MAX_STORED_FILES] count guard when it is enabled.
+     *
+     * Called after every finished segment and once on service start, so lowering the
+     * retention setting takes effect immediately rather than only when a new
+     * recording completes.
+     */
     private fun pruneOldRecords() {
         val dir = getExternalFilesDir(null) ?: return
         val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
-        val excess = files.size - Constants.MAX_STORED_FILES
-        if (excess > 0) files.take(excess).forEach { it.delete() }
+        val cutoff = System.currentTimeMillis() - retentionMillis(
+            prefs.getInt(Constants.PREF_RETENTION_DAYS, Constants.DEFAULT_RETENTION_DAYS)
+        )
+        files.filter { it.lastModified() < cutoff }.forEach { it.delete() }
+
+        if (Constants.MAX_STORED_FILES > 0) {
+            val remaining = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+            val excess = remaining.size - Constants.MAX_STORED_FILES
+            if (excess > 0) remaining.take(excess).forEach { it.delete() }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -449,10 +478,10 @@ class AudioRecorderService : Service() {
 
     // ------------------------------------------------------------------ power
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock(timeoutMs: Long) {
         if (wakeLock?.isHeld == true) return
         try {
-            wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+            wakeLock?.acquire(timeoutMs)
         } catch (e: Exception) {
             Log.w(TAG, "Wake lock unavailable", e)
         }
@@ -473,11 +502,18 @@ class AudioRecorderService : Service() {
         private const val CHANNEL_ID = "com.miguelrochefort.channel.audiorecorderservice"
         private const val NOTIFICATION_ID = 2
         private const val MEDIA_3GPP = "audio/3gpp"
-        private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
+        private const val WAKE_LOCK_SLACK_MS = 60 * 1000L
 
-        private const val PREF_RECORDING_LENGTH = "recording_length"
-        private const val PREF_MEDIA_FORMAT = "media_format"
-        private const val PREF_API_ENDPOINT = "api_endpoint"
+        /**
+         * Segment length in milliseconds. Clamped to [Constants.MAX_SEGMENT_MINUTES]:
+         * MediaRecorder is not built for longer single files, so the stored value is
+         * never trusted directly.
+         */
+        fun segmentLengthMillis(minutes: Int): Long =
+            TimeUnit.MINUTES.toMillis(minutes.coerceIn(1, Constants.MAX_SEGMENT_MINUTES).toLong())
+
+        /** Retention window in milliseconds; at least one day so cleanup never wipes everything. */
+        fun retentionMillis(days: Int): Long = TimeUnit.DAYS.toMillis(days.coerceAtLeast(1).toLong())
 
         fun extensionFor(mediaString: String): String = when (mediaString) {
             "video/mpeg" -> "mp4"

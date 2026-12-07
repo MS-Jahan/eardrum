@@ -15,6 +15,12 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!--
+        Held for the length of each segment. Without it acquire() throws
+        SecurityException and the CPU is free to sleep mid-recording.
+    -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- Resume-on-boot marker only; the service may not be started from BOOT_COMPLETED. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
