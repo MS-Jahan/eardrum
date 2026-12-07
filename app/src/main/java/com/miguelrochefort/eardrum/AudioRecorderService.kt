@@ -1,7 +1,7 @@
 package com.miguelrochefort.eardrum
 
+import android.Manifest
 import android.annotation.SuppressLint
-import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,23 +10,30 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.media.MediaRecorder
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
-import android.os.SystemClock
+import android.os.Looper
+import android.os.PowerManager
+import android.preference.PreferenceManager
 import android.util.Log
-import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -38,442 +45,443 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 
-
-/*
-    This is the service that does most of the work. Attaches to a notification
-    to allow running in foreground. This service takes care of all the sensor
-    data and uploading to the server
+/**
+ * Records audio continuously from a microphone foreground service.
+ *
+ * Coverage is built from back-to-back segments: MediaRecorder cannot produce one
+ * infinite file, so the recorder is closed and reopened slightly before the
+ * segment limit, with the next segment starting immediately ([Constants.SEGMENT_OVERLAP_MS]).
+ * Settings are read from SharedPreferences on every start, so a service restart
+ * with a null intent (START_STICKY) resumes with the user's current settings.
  */
 class AudioRecorderService : Service() {
-    // Variables for running upload in coroutines as per best practices
+
     private val job = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + job)
-    // Variable to store the intent for the scheduled service to allow
-    // cancelling the alarm
-    private var pendingIntent: PendingIntent? = null
-    // Variables for the media recorder
-    private var mediaRecorderStarted = false
+
+    private lateinit var thread: HandlerThread
+    private lateinit var handler: Handler
+    private var wakeLock: PowerManager.WakeLock? = null
+
     private var recorder: MediaRecorder? = null
-    // Variables for GPS, both using GNSS and network
-    // Network provider hasn't really been tested
-    private var currentLocationGPS: Location? = null
-    private var currentLocationNet: Location? = null
-    private var locationManagerGPS: LocationManager? = null
-    private var locationManagerNet: LocationManager? = null
-    private val gpsLocationListener: LocationListener =
-        LocationListener { location -> currentLocationGPS = location }
-    private val netLocationListener: LocationListener =
-        LocationListener { location -> currentLocationNet = location }
-    // Variables to store ID and settings
-    private var sensorID: String? = null
-    private var outputPath: String? = null
-    private var timeStamp: String? = null
-    private var recordingLength: Float? = null
-    private var recordingInterval: Float? = null
-    private var mediaFormat: String? = null
-    private var mediaString: String? = null
-    private var apiURL: String? = null
+    private var isRecording = false
+    private var currentPath: String? = null
+    private var mediaString: String = MEDIA_3GPP
 
+    private var segmentLengthMs: Long = TimeUnit.MINUTES.toMillis(1)
 
-    override fun onBind(intent: Intent): IBinder {
-        TODO("Return the communication channel to the service.")
-    }
+    private val prefs: SharedPreferences by lazy { PreferenceManager.getDefaultSharedPreferences(this) }
 
+    private var locationManager: LocationManager? = null
+    private var currentLocation: Location? = null
+    private val locationListener = LocationListener { currentLocation = it }
+
+    private val rotateSegment = Runnable { rotate() }
+
+    override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        createNotificationChannel()
+        if (!promoteToForeground()) return
 
-        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.O) {
-            startForeground()
-        } else {
-            startForeground(1, Notification())
-        }
-        createRecorder()
+        thread = HandlerThread("eardrum-recorder").also { it.start() }
+        handler = Handler(thread.looper)
+
+        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "eardrum:recording")
+        wakeLock?.setReferenceCounted(false)
+
+        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager?
     }
 
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Parse all passed in settings and store to local variables
-        // TODO: ensure that sensorID is passed in the intent
-        sensorID = intent?.getStringExtra("sensorID")
-        recordingLength = intent?.getFloatExtra("recordingLength", Constants.RECORDING_LENGTH)
-        recordingInterval = intent?.getFloatExtra("recordingInterval", Constants.RECORDING_INTERVAL)
-        mediaFormat = intent?.getStringExtra("mediaFormat")
-        apiURL = intent?.getStringExtra("apiEndpoint")
-
-        // Start or stop recording and upload if stopping
-        // Set next alarm to start or stop recording
-        if (mediaRecorderStarted) {
-            stopRecorder()
-            uploadData(outputPath!!)
-        } else {
-            startRecorder()
+        when (intent?.action) {
+            Constants.ACTION_STOP_USER -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
-        setNextAlarm()
+
+        segmentLengthMs = segmentLengthMillis()
+        startIfNeeded()
+        // START_STICKY: if the OS kills the process it restarts the service with a
+        // null intent, and we resume with whatever settings are in effect.
         return START_STICKY
     }
 
-
-    /*
-        When this service is destroyed from MainActivity, make sure to cancel
-        any scheduled alarms using the stored intent. Also make sure to cancel
-        any jobs (from uploading)
-     */
     override fun onDestroy() {
         super.onDestroy()
         job.cancelChildren()
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        pendingIntent?.let { alarmManager.cancel(it) }
+        if (::handler.isInitialized) {
+            handler.removeCallbacksAndMessages(null)
+            handler.post { teardownRecorder() }
+        } else {
+            teardownRecorder()
+        }
+        if (::thread.isInitialized) thread.quitSafely()
+        stopForegroundCompat()
     }
 
+    // ------------------------------------------------------------------ recording
 
-    // Set notification to tie service to
-    @RequiresApi(Build.VERSION_CODES.O)
-    private fun startForeground() {
-        val channelId = "com.miguelrochefort.channel.audiorecorderservice"
-        val channelName = "AudioRecorderService Channel"
-        val channel = NotificationChannel(
-            channelId,
-            channelName,
-            NotificationManager.IMPORTANCE_NONE
-        )
-        val manager =  (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-        manager.createNotificationChannel(channel)
-        val notificationBuilder = NotificationCompat.Builder(this, channelId)
-        val notification: Notification = notificationBuilder.setOngoing(true)
-            .setContentTitle(getString(R.string.notification_title))
-            .setPriority(NotificationManager.IMPORTANCE_MIN)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .setSmallIcon(R.drawable.ic_stat)
-            .build()
-        startForeground(2, notification)
+    private fun startIfNeeded() {
+        if (isRecording) return
+        acquireWakeLock()
+        registerLocationUpdates()
+        handler.post {
+            startSegment()
+            scheduleRotation()
+        }
     }
 
-
-    /*
-        Create recorder and gps sensor objects
-     */
-    private fun createRecorder() {
-        recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-            MediaRecorder(this)
-        else
-            MediaRecorder()
-        locationManagerGPS = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        locationManagerNet = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    private fun scheduleRotation() {
+        handler.removeCallbacks(rotateSegment)
+        // Close the current segment before it grows past the requested length.
+        val delay = (segmentLengthMs - Constants.SEGMENT_OVERLAP_MS).coerceAtLeast(1_000L)
+        handler.postDelayed(rotateSegment, delay)
     }
 
+    private fun rotate() {
+        stopSegment()
+        startSegment()
+        scheduleRotation()
+    }
 
-    /*
-        Sets up and starts recording. Different output formats and encoders are
-        available depending on Android version and hardware.
-        TODO: Check what's available to populate settings page
-        TODO: Enable changing more settings such as bitrate and sampling rate
-        TODO: Possibly use AudioRecorder instead for more control over recording
-     */
-    private fun startRecorder() {
-        if (mediaRecorderStarted) {
-            recorder?.stop()
-            recorder?.reset()
+    private fun startSegment() {
+        if (isRecording) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Log.e(TAG, "RECORD_AUDIO not granted; stopping service")
+            stopSelf()
+            return
         }
 
-        recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-            MediaRecorder(this)
-        else
-            MediaRecorder()
-        // There are some other ones you can try and use but MediaRecorder doesn't
-        // provide much granularity
-        recorder?.setAudioSource(MediaRecorder.AudioSource.MIC)
-        // These combinations are just what examples or what experiment has
-        // worked and may not be optimal or available on some configurations
-        // TODO: Look into best configurations or make it configurable
+        val format = prefs.getString(PREF_MEDIA_FORMAT, Constants.MEDIA_FORMAT) ?: Constants.MEDIA_FORMAT
+        val candidate = newRecorder()
         try {
-            if (mediaFormat == "mp4") {
-                recorder?.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                recorder?.setAudioEncoder(MediaRecorder.AudioEncoder.HE_AAC)
+            candidate.setAudioSource(MediaRecorder.AudioSource.MIC)
+            if (format == "mp4") {
+                candidate.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                candidate.setAudioEncoder(MediaRecorder.AudioEncoder.HE_AAC)
                 mediaString = "video/mpeg"
-            } else if (mediaFormat == "3gpp") {
-                recorder?.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
-                recorder?.setAudioEncoder(MediaRecorder.AudioEncoder.DEFAULT)
-                mediaString = "audio/3gpp"
-            } else if (mediaFormat == "opus" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                recorder?.setOutputFormat(MediaRecorder.OutputFormat.OGG)
-                recorder?.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
-                mediaString = "audio/opus"
+            } else if (format == "3gpp") {
+                candidate.setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
+                candidate.setAudioEncoder(MediaRecorder.AudioEncoder.DEFAULT)
+                mediaString = MEDIA_3GPP
             } else {
-                recorder?.setOutputFormat(MediaRecorder.OutputFormat.DEFAULT)
-                recorder?.setAudioEncoder(MediaRecorder.AudioEncoder.DEFAULT)
-                mediaString = "audio/3gpp"
+                candidate.setOutputFormat(MediaRecorder.OutputFormat.OGG)
+                candidate.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
+                mediaString = "audio/opus"
             }
+            try {
+                candidate.setAudioChannels(2)
+            } catch (e: Exception) {
+                Log.w(TAG, "Stereo not supported, continuing in mono", e)
+            }
+            candidate.setAudioEncodingBitRate(128_000)
+            candidate.setAudioSamplingRate(48_000)
+            val path = newFilePath()
+            candidate.setOutputFile(path)
+            candidate.prepare()
+            candidate.start()
+            recorder = candidate
+            currentPath = path
+            isRecording = true
+            updateNotification(path)
         } catch (e: Exception) {
-            // TODO: Possibly alert user that default is going to be used
-            recorder?.setOutputFormat(MediaRecorder.OutputFormat.DEFAULT)
-            recorder?.setAudioEncoder(MediaRecorder.AudioEncoder.DEFAULT)
-            mediaString = "audio/3gpp"
+            Log.e(TAG, "Could not start segment with format '$format'", e)
+            candidate.release()
+            // One retry with the format every device supports.
+            if (format != "3gpp") {
+                prefs.edit().putString(PREF_MEDIA_FORMAT, "3gpp").apply()
+                startSegment()
+            } else {
+                stopSelf()
+            }
         }
-        // Try to set stereo (seems to be default using MediaRecorder)
-        try {
-            recorder?.setAudioChannels(2)
-        } catch (e: Exception) {
-            Log.e("test", "Unable to set stereo recording")
-        }
-        recorder?.setAudioEncodingBitRate(128000)
-        recorder?.setAudioSamplingRate(48000)
-        outputPath = getFilePath()
-        recorder?.setOutputFile(outputPath)
-        // Prepare has to be called before start (see docs)
-        recorder?.prepare()
-        recorder?.start()
-        mediaRecorderStarted = true
     }
 
-
-    /*
-        Stop recorder, reset settings, and release
-     */
-    private fun stopRecorder() {
-        if (mediaRecorderStarted) {
+    private fun stopSegment() {
+        if (!isRecording) return
+        isRecording = false
+        try {
             recorder?.stop()
+        } catch (e: Exception) {
+            // stop() throws when no valid data was written; the file is unusable then.
+            Log.e(TAG, "Recorder stop failed", e)
+            currentPath?.let { File(it).takeIf { f -> f.length() == 0L }?.delete() }
+            currentPath = null
+        }
+        try {
             recorder?.reset()
             recorder?.release()
+        } catch (e: Exception) {
+            Log.e(TAG, "Recorder release failed", e)
         }
-        mediaRecorderStarted = false
+        recorder = null
+        currentPath?.let { onSegmentFinished(it) }
+        currentPath = null
     }
 
+    private fun teardownRecorder() {
+        stopSegment()
+        releaseWakeLock()
+        locationManager?.removeUpdates(locationListener)
+    }
 
-    /*
-        Simple function to get formatted timestamp for filename
-     */
-    private fun getTimeStamp() : String {
-        val tz = TimeZone.getTimeZone("UTC")
+    private fun newRecorder(): MediaRecorder =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else MediaRecorder()
+
+    private fun segmentLengthMillis(): Long {
+        val minutes = prefs.getFloat(PREF_RECORDING_LENGTH, Constants.RECORDING_LENGTH)
+            .coerceAtLeast(Constants.MIN_SEGMENT_MINUTES)
+        return TimeUnit.MINUTES.toMillis(minutes.toLong().coerceAtLeast(1))
+    }
+
+    private fun newFilePath(): String =
+        File(getExternalFilesDir(null), "${timeStamp()}.${extensionFor(mediaString)}").absolutePath
+
+    private fun timeStamp(): String {
         val df = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-        df.timeZone = tz
-        timeStamp = df.format(Date())
+        df.timeZone = TimeZone.getTimeZone("UTC")
         return df.format(Date())
     }
 
+    // ------------------------------------------------------------------ upload / retention
 
-    /*
-        Gets the file path from the application data directory.
-        This needs to be changed if using custom directory in the future
-     */
-    private fun getFilePath() : String {
-        return getExternalFilesDir(null)?.absolutePath + "/${getFileName()}"
+    private fun onSegmentFinished(path: String) {
+        val endpoint = prefs.getString(PREF_API_ENDPOINT, Constants.API_URL).orEmpty()
+        val file = File(path)
+        if (!file.exists() || file.length() == 0L) {
+            file.delete()
+            return
+        }
+        if (endpoint.isNotBlank() && ContextCompat.checkSelfPermission(
+                this, Manifest.permission.INTERNET
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            uploadSegment(file, endpoint)
+        }
+        pruneOldRecords()
     }
 
-
-    /*
-        Set filename based on the media format and timestamp
+    /**
+     * Uploads one finished segment. The local file is deleted only after a
+     * successful response, so a dead endpoint never costs a recording.
      */
-    private fun getFileName() : String {
-        val nowAsISO = getTimeStamp()
-        var fileName = "${nowAsISO}.3gpp"
-        if (mediaString == "video/mpeg") {
-            fileName = "${nowAsISO}.mp4"
-        } else if (mediaString == "audio/3gpp") {
-            fileName = "${nowAsISO}.3gpp"
-        } else if (mediaString == "audio/opus") {
-            fileName = "${nowAsISO}.ogg"
-        }
-        return fileName
-    }
-
-
-    /*
-        Handles uploading the data to the server. Creates the request using OkHttp
-        and launches the upload in a coroutine.
-        TODO: Handle errors better, add retries and other optimizations
-     */
-    private fun uploadData(audioFilePath: String) {
-        val stat: Status = getStatus()
-        // Old json metadata format
-        val statusJson: String = Json.encodeToString(Status.serializer(), stat)
-
-        val client = OkHttpClient()
-        val url = apiURL
-
-        // Create the request body
-        val requestBody = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("sensor_id", stat.sensorID)
-            .addFormDataPart("timestamp", stat.timestamp)
-            .addFormDataPart("lat", stat.lat.toString())
-            .addFormDataPart("lon", stat.lon.toString())
-            .addFormDataPart("accuracy", stat.accuracy.toString())
-            .addFormDataPart("battery", stat.battery.toString())
-            .addFormDataPart("temperature", stat.temperature.toString())
-            .addFormDataPart(
-                "audio_file",
-                outputPath,
-                File(audioFilePath).asRequestBody(mediaString?.toMediaType())
-            )
-            .build()
-
-        // Add the headers and build request
-        val request = url?.let {
-            Request.Builder()
-                .url(it)
-                .addHeader("accept", "application/json")
-                .addHeader("Accept-Encoding", "identity")
-                .post(requestBody)
-                .build()
-        }
-
-        // Launch request in coroutine, look for response
+    private fun uploadSegment(file: File, endpoint: String) {
+        val status = captureStatus(file)
+        val mediaType = mediaString.toMediaType()
         scope.launch {
-            val response: Response? = request?.let {
-                try {
-                    client.newCall(it).execute()
-                } catch (e: Exception) {
-                    null
+            try {
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("sensor_id", status.sensorID)
+                    .addFormDataPart("timestamp", status.timestamp)
+                    .addFormDataPart("lat", status.lat.toString())
+                    .addFormDataPart("lon", status.lon.toString())
+                    .addFormDataPart("accuracy", status.accuracy.toString())
+                    .addFormDataPart("battery", status.battery.toString())
+                    .addFormDataPart("temperature", status.temperature.toString())
+                    .addFormDataPart("audio_file", file.name, file.asRequestBody(mediaType))
+                    .build()
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .addHeader("accept", "application/json")
+                    .addHeader("Accept-Encoding", "identity")
+                    .post(body)
+                    .build()
+                OkHttpClient().newCall(request).execute().use { response: Response ->
+                    if (response.isSuccessful) {
+                        file.delete()
+                    } else {
+                        Log.e(TAG, "Upload failed with ${response.code}; keeping ${file.name}")
+                    }
                 }
-            }
-
-            if (response != null) {
-                if (response.isSuccessful) {
-                    val responseBody = response.body?.string()
-                    Log.i("test", responseBody.toString())
-                } else {
-                    Log.e("test", "Failed to upload data ${response.code}")
-                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Upload failed; keeping ${file.name}", e)
             }
         }
     }
 
+    /** Keeps disk usage bounded when uploads are off or failing. */
+    private fun pruneOldRecords() {
+        val dir = getExternalFilesDir(null) ?: return
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+        val excess = files.size - Constants.MAX_STORED_FILES
+        if (excess > 0) files.take(excess).forEach { it.delete() }
+    }
 
-    /*
-        Function to get status from the various sensors. Currently, GPS and Battery
-        stats are checked. GPS status happens through listeners while battery
-        happens through intents.
-        TODO: Look into using FusedProvider (requires play services though)
-        TODO: Look into other sensors such as cpu usage
-     */
     @SuppressLint("MissingPermission")
-    private fun getStatus(): Status {
-        val lastKnownLocationByGps =
-            locationManagerGPS?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-        lastKnownLocationByGps?.let {
-            currentLocationGPS = lastKnownLocationByGps
-        }
-        val lastKnownLocationByNet =
-            locationManagerNet?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-        lastKnownLocationByNet?.let {
-            currentLocationNet = lastKnownLocationByNet
-        }
-
-        var lat: Double? = 0.0
-        var lon: Double? = 0.0
+    private fun captureStatus(file: File): Status {
+        var lat = 0f
+        var lon = 0f
         var accuracy = 0f
-        val accuracyGPS: Float? = currentLocationGPS?.accuracy
-        val accuracyNet: Float? = currentLocationNet?.accuracy
-
-        if (accuracyNet != null && accuracyNet > accuracyGPS!!) {
-            lat = currentLocationNet?.latitude
-            lon = currentLocationNet?.longitude
-            accuracy = accuracyNet
-        } else if (accuracyGPS != null) {
-            lat = currentLocationGPS?.latitude
-            lon = currentLocationGPS?.longitude
-            accuracy = accuracyGPS
+        val granted = hasLocationPermission()
+        val location = if (granted) {
+            runCatching {
+                locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                    ?: locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            }.getOrNull()
+        } else {
+            null
+        } ?: currentLocation
+        location?.let {
+            lat = it.latitude.toFloat()
+            lon = it.longitude.toFloat()
+            accuracy = it.accuracy
         }
 
-        val batteryStatus: Intent? = IntentFilter(Intent.ACTION_BATTERY_CHANGED).let { ifilter ->
-            this.registerReceiver(null, ifilter)
-        }
-        val battery: Float? = batteryStatus?.let { intent ->
-            val level: Int = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale: Int = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-            level * 100 / scale.toFloat()
-        }
-        val temperature: Double? =
-            batteryStatus?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)?.div(10.0)
+        val batteryStatus = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val battery = batteryStatus?.let {
+            val level = it.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = it.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (scale > 0) level * 100f / scale else 0f
+        } ?: 0f
+        val temperature = batteryStatus
+            ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
+            ?.takeIf { it > 0 }?.div(10.0) ?: 0.0
 
-        Log.i(
-            "test",
-            "Current Location GPS = [lat : ${currentLocationGPS?.latitude}, " +
-                "lng : ${currentLocationGPS?.longitude}, " +
-                "acc : ${currentLocationGPS?.accuracy}]",
-        )
-        Log.i(
-            "test",
-            "Current Location Net = [lat : ${currentLocationNet?.latitude}, " +
-                "lng : ${currentLocationNet?.longitude}, " +
-                "acc : ${currentLocationNet?.accuracy}]",
-        )
-        Log.i(
-            "test",
-            "Battery Percentage : $battery",
-        )
-        Log.i(
-            "test",
-            "Battery Temperature : $temperature",
-        )
-
-        val status = Status(
-            sensorID = sensorID!!,
-            timestamp = timeStamp!!,
-            lat = lat!!.toFloat(),
-            lon = lon!!.toFloat(),
+        return Status(
+            sensorID = prefs.getString(Constants.UUID_PREF_KEY, "unknown") ?: "unknown",
+            timestamp = file.nameWithoutExtension,
+            lat = lat,
+            lon = lon,
             accuracy = accuracy,
-            battery = battery!!,
-            temperature = temperature!!
+            battery = battery,
+            temperature = temperature
         )
-        return status
     }
 
-
-    /*
-        Sets the next alarm to start or stop recording. Makes sure to save intent
-        if service needs to be destroyed. Register and unregister listeners to make sure
-        we're not constantly listening to sensors
-     */
     @SuppressLint("MissingPermission")
-    private fun setNextAlarm() {
-        var interval = recordingLength?.times(60000) // Stop a recording after some time
-
-        if (!mediaRecorderStarted) {
-            interval =
-                recordingInterval?.times(60000) // Start a new recording session every interval
-
-            locationManagerGPS?.removeUpdates(gpsLocationListener)
-            locationManagerNet?.removeUpdates(netLocationListener)
-        } else {
-            if (locationManagerGPS?.isProviderEnabled("GPS_PROVIDER") == true) {
-                locationManagerGPS?.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    5000,
-                    0F,
-                    gpsLocationListener
-                )
+    private fun registerLocationUpdates() {
+        if (!hasLocationPermission()) return
+        try {
+            if (locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
+                locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60_000L, 0f, locationListener)
             }
-            if (locationManagerGPS?.isProviderEnabled("NETWORK_PROVIDER") == true) {
-                locationManagerNet?.requestLocationUpdates(
-                    LocationManager.NETWORK_PROVIDER,
-                    5000,
-                    0F,
-                    netLocationListener
-                )
+        } catch (e: Exception) {
+            Log.w(TAG, "Location updates unavailable", e)
+        }
+    }
+
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    // ------------------------------------------------------------------ foreground
+
+    /**
+     * Promotes the service to the foreground. On Android 14+ this must happen with
+     * the `microphone` type while the app still counts as in-use, otherwise the
+     * platform throws; a failure is reported instead of crashing the app.
+     */
+    private fun promoteToForeground(): Boolean {
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(null),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                else
+                    0
+            )
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Not allowed to start microphone foreground service", e)
+            stopSelf()
+            false
+        }
+    }
+
+    private fun updateNotification(path: String?) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        try {
+            manager.notify(NOTIFICATION_ID, buildNotification(path))
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Cannot update notification", e)
+        }
+    }
+
+    private fun buildNotification(path: String?): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stop = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AudioRecorderService::class.java).setAction(Constants.ACTION_STOP_USER),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setOngoing(true)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(path?.let { File(it).name } ?: getString(R.string.notification_text))
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentIntent(open)
+            .addAction(0, getString(R.string.notification_stop), stop)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        // IMPORTANCE_LOW keeps the ongoing notification visible without sound.
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, getString(R.string.notification_channel), NotificationManager.IMPORTANCE_LOW)
+        )
+    }
+
+    private fun stopForegroundCompat() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    }
+
+    // ------------------------------------------------------------------ power
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        try {
+            wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+        } catch (e: Exception) {
+            Log.w(TAG, "Wake lock unavailable", e)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        if (wakeLock?.isHeld == true) {
+            try {
+                wakeLock?.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "Wake lock release failed", e)
             }
         }
+    }
 
-        // Create new service with settings for alarm to call
-        val service: PendingIntent?
-        val intent = Intent(applicationContext, AudioRecorderService::class.java)
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        intent.putExtra("sensorID", sensorID)
-        intent.putExtra("recordingLength", recordingLength)
-        intent.putExtra("recordingInterval", recordingInterval)
-        intent.putExtra("mediaFormat", mediaFormat)
-        intent.putExtra("apiEndpoint", apiURL)
+    companion object {
+        private const val TAG = "Eardrum"
+        private const val CHANNEL_ID = "com.miguelrochefort.channel.audiorecorderservice"
+        private const val NOTIFICATION_ID = 2
+        private const val MEDIA_3GPP = "audio/3gpp"
+        private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
 
-        service = PendingIntent.getService(this, 0, intent,
-            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        pendingIntent = service
+        private const val PREF_RECORDING_LENGTH = "recording_length"
+        private const val PREF_MEDIA_FORMAT = "media_format"
+        private const val PREF_API_ENDPOINT = "api_endpoint"
 
-        // There's a few different settings you can use, but we chose to use
-        // the precise realtime with wakeup
-        alarmManager.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP,
-            SystemClock.elapsedRealtime() + (interval!!).toLong(),
-            service)
+        fun extensionFor(mediaString: String): String = when (mediaString) {
+            "video/mpeg" -> "mp4"
+            "audio/opus" -> "ogg"
+            else -> "3gpp"
+        }
     }
 }

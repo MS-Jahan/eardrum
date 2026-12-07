@@ -12,23 +12,25 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults.topAppBarColors
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import me.zhanghai.compose.preference.ListPreferenceType
 import me.zhanghai.compose.preference.ProvidePreferenceLocals
 import me.zhanghai.compose.preference.listPreference
+import me.zhanghai.compose.preference.preference
 import me.zhanghai.compose.preference.sliderPreference
 import me.zhanghai.compose.preference.switchPreference
 import me.zhanghai.compose.preference.textFieldPreference
 
 class UI {
-    /*
-        Main page for UI. Simple Jetpack Compose window with a top
-        bar and material colors. Settings options will be created inside.
-        Can be previewed in Android Studio without building
-     */
+
     @OptIn(ExperimentalMaterial3Api::class)
     @Preview
     @Composable
@@ -40,15 +42,12 @@ class UI {
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         titleContentColor = MaterialTheme.colorScheme.primary,
                     ),
-                    title = {
-                        Text("Eardrum")
-                    }
+                    title = { Text("Eardrum") }
                 )
             },
         ) { innerPadding ->
             Column(
-                modifier = Modifier
-                    .padding(innerPadding),
+                modifier = Modifier.padding(innerPadding),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -57,20 +56,21 @@ class UI {
         }
     }
 
-    /*
-        All settings options are created with functions from the following project
-        https://github.com/zhanghai/ComposePreference
-        Settings get recorded to the default SharedPreferences for the app and
-        can be accessed using getDefaultSharedPreferences
-        More settings can easily be added and will be appended to the LazyColumn
-        TODO: Look at AudioMoth and implement some settings from there
+    /**
+     * Settings are stored in the default SharedPreferences and re-read by
+     * [AudioRecorderService] on every segment, so changes need no restart.
+     * https://github.com/zhanghai/ComposePreference
      */
     @Composable
     fun SettingsPage() {
+        val context = LocalContext.current
+        // Recomputed on every recomposition after returning from a settings screen.
+        var dkma by remember { mutableStateOf(DkmaHelper.state(context)) }
+
         ProvidePreferenceLocals {
             LazyColumn(modifier = Modifier.fillMaxSize()) {
                 switchPreference(
-                    key = "enable_recording",
+                    key = Constants.PREF_ENABLE_RECORDING,
                     defaultValue = true,
                     title = { Text(text = "Enable recording") },
                     summary = { Text(text = if (it) "On" else "Off") }
@@ -78,17 +78,8 @@ class UI {
                 sliderPreference(
                     key = "recording_length",
                     defaultValue = Constants.RECORDING_LENGTH,
-                    title = { Text(text = "Recording length") },
+                    title = { Text(text = "Segment length") },
                     valueRange = 0.5f..5f,
-                    valueSteps = 8,
-                    summary = { Text(text = "Minutes") },
-                    valueText = { Text(text = "%.1f".format(it)) }
-                )
-                sliderPreference(
-                    key = "recording_interval",
-                    defaultValue = Constants.RECORDING_INTERVAL,
-                    title = { Text(text = "Recording interval") },
-                    valueRange = 1f..10f,
                     valueSteps = 8,
                     summary = { Text(text = "Minutes") },
                     valueText = { Text(text = "%.1f".format(it)) }
@@ -104,9 +95,30 @@ class UI {
                 textFieldPreference(
                     key = "api_endpoint",
                     defaultValue = Constants.API_URL,
-                    title = { Text(text = "API endpoint address") },
+                    title = { Text(text = "Upload endpoint") },
                     textToValue = { it },
-                    summary = { Text(text = it) }
+                    summary = { Text(text = it.ifBlank { "Disabled — recordings stay on device" }) }
+                )
+                // The whole dontkillmyapp.com problem in one row.
+                preference(
+                    key = "battery_reliability",
+                    title = { Text(text = context.getString(R.string.battery_title)) },
+                    summary = {
+                        val text = context.getString(R.string.manufacturer_note, dkma.manufacturer) + " " +
+                            context.getString(
+                                if (dkma.batteryOptimizationIgnored) R.string.battery_summary_ok
+                                else R.string.battery_summary_bad
+                            )
+                        Text(text = text)
+                    },
+                    onClick = {
+                        dkma = DkmaHelper.state(context)
+                        if (!dkma.batteryOptimizationIgnored) {
+                            DkmaHelper.requestIgnoreBatteryOptimizations(context)
+                        } else {
+                            DkmaHelper.openAutostartSettings(context)
+                        }
+                    }
                 )
             }
         }

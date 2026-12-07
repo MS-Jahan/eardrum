@@ -1,43 +1,150 @@
 # Eardrum
 
-Background audio recorder for Android
+Continuous background audio recorder for Android.
 
-## Instructions
+Fork of [`rjwc1/eardrum`](https://github.com/rjwc1/eardrum) (itself a fork of
+[`miguelrochefort/eardrum`](https://github.com/miguelrochefort/eardrum)), rebuilt
+for Android 14–16 and hardened against OEM battery managers. This fork keeps the
+Compose settings UI, the multiple audio formats and the optional server upload,
+and fixes the parts that stopped working on modern Android.
 
-1. Accept permissions:
-	* `Manifest.permission.RECORD_AUDIO` allows Eardrum to hear audio.
-	* `Manifest.permission.WRITE_EXTERNAL_STORAGE` allows Eardrum to remember audio.
-	* `android.permission.ACCESS_COARSE_LOCATION`, `android.permission.ACCESS_FINE_LOCATION`, and `android.permission.ACCESS_BACKGROUND_LOCATION` allow Eardrum to record location.
+## What changed in this fork
 
-2. AudioRecorderService gets started by:
-	* `MainActivity` every time you enable Eardrum.
-	* `AlarmManager` every interval configurable on the settings page.
+### 1. Foreground service type (Android 14+ hard requirement)
 
-3. AudioRecorderService creates a new recording or stops a recording every time it's started:
-	* Records audio in the background using your device's main microphone.
-	* Writes audio to a file with pattern `yyyy-MM-dd'T'HH:mm:ss'Z.ext`.
-	* Stores the files at `/storage/emulated/0/Android/data/com.miguelrochefort.eardrum/`.
-	* Uploads the file with sensor data to configured server.
+Android 14 (API 34) requires every foreground service to declare a type, and a
+microphone service additionally needs the `FOREGROUND_SERVICE_MICROPHONE`
+permission. Upstream declared neither, so `startForeground()` threw
+`MissingForegroundServiceTypeException` / `SecurityException` and recording died
+on any current device. This fork declares
+`android:foregroundServiceType="microphone"`, adds the permission, and promotes
+the service with `ServiceCompat.startForeground(..., FOREGROUND_SERVICE_TYPE_MICROPHONE)`.
+
+### 2. No microphone service from `BOOT_COMPLETED`
+
+`RECORD_AUDIO` is a *while-in-use* permission. On Android 14+ an app cannot
+create a `microphone` foreground service from the background — including from a
+`BOOT_COMPLETED` receiver (§ *Restrictions on starting foreground services that
+need while-in-use permissions*) — and Android 15 extends the boot ban to more
+service types. Upstream's alarm-based restart ran straight into this.
+
+This fork:
+
+* starts the service from `MainActivity.onStart()` only, i.e. with a visible
+  activity, which is the one path the platform always allows;
+* lets `BootReceiver` set a `resume_pending` flag and post a notification instead
+  of starting the service — the service then resumes on the next app launch;
+* returns `START_STICKY` so a low-memory kill is followed by a restart with a
+  null intent, which re-reads settings and resumes.
+
+### 3. Continuous coverage without gaps
+
+`MediaRecorder` cannot write one endless file. Upstream stopped at
+`recording_length` and waited a whole `recording_interval` before starting again
+(up to 10 minutes of silence per hour). This fork rotates segments back-to-back:
+the next segment starts immediately, `SEGMENT_OVERLAP_MS` before the previous one
+ends, and only the segment length remains a setting.
+
+### 4. Reliability against OEM battery managers (dontkillmyapp.com)
+
+Manufacturers such as Xiaomi, Huawei, OnePlus and Vivo kill background services
+regardless of the Android rules (see <https://dontkillmyapp.com/> — Huawei,
+Xiaomi and OnePlus top the list). No app can override that from code; the only
+supported remedies are a battery-optimization exemption and the vendor's own
+autostart screen. This fork adds:
+
+* a "Background reliability" row on the settings screen that shows the detected
+  manufacturer and whether the app is exempt from battery optimization;
+* one tap to open the system exemption dialog
+  (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`), then the vendor's autostart
+  screen when the device exposes one, falling back to the device's page on
+  dontkillmyapp.com;
+* a `PARTIAL_WAKE_LOCK` held only while recording, so the CPU does not sleep
+  mid-segment.
+
+### 5. Crash and data-safety fixes
+
+* `onBind` returned `TODO()` → `NullPointerException`; now returns `null`.
+* `getStatus()` used `!!` on nullable GPS/battery values in the background
+  service — a `NullPointerException` was one missing fix away. It is now
+  null-safe, and the `getAllNetworkInfo()`-era provider checks are gone.
+* Uploads no longer delete the recording on failure: the local file is removed
+  only after a successful response, so a dead endpoint no longer destroys data.
+* Disk usage is bounded (`MAX_STORED_FILES`); `WRITE_EXTERNAL_STORAGE` and the
+  app-private directory make it unnecessary.
+* Fixed file naming: the timestamp used to be written as `.3gpp` regardless of
+  format, so Opus recordings were unplayable.
+* The stop path no longer crashes when `MediaRecorder.stop()` throws on a
+  zero-length segment.
+
+### 6. Build
+
+`compileSdk`/`targetSdk` 35, minSdk 23, AGP 8.7.3, Kotlin 2.0.21 (Compose
+compiler plugin), Java 17. Upstream's `targetSdk 29` was the reason all of the
+above went unnoticed.
+
+### 7. Upload is opt-in
+
+The inherited default endpoint is a dead university host, and uploads made the
+app report nothing while silently failing. The default endpoint is now empty
+(record locally only); set it in Settings to upload. Location permissions are
+requested only when an endpoint is configured.
+
+## Behaviour
+
+* Audio is written to `/storage/emulated/0/Android/data/com.miguelrochefort.eardrum/`
+  as `<UTC timestamp>.<ext>` (`ogg` for Opus, `mp4`, `3gpp`).
+* Segments are continuous while recording is enabled, including across screen-off.
+* Recording stops only when you turn it off in the app (or when a manufacturer's
+  battery manager kills the process — see §4).
+
+## Limitations (what no app can fix)
+
+* Android forbids starting the microphone service from boot or from the
+  background. After a reboot, open the app once; a notification reminds you.
+* Aggressive OEM task killers can still stop the process. Use the battery row on
+  the settings screen; the vendor guide at <https://dontkillmyapp.com/> is the
+  final word per device.
+* Root/`specialUse`-style escapes are not implemented — Play policy disallows the
+  microphone type for non-microphone use cases anyway.
 
 ## Settings
-There are five main settings that can be accessed on the app main page
-1. Enable recording: Start or stop Eardrum
-2. Recording length: Length of recording
-3. Recording interval: Iterval between recordings
-4. Media format: Which format to save audio in
-5. API endpoint address: Address of server to upload to
 
-## Screenshot
-![image](app2.png)
+1. Enable recording — start/stop the recorder.
+2. Segment length — minutes per audio file (0.5–5).
+3. Media format — `opus` (default, smallest), `mp4`, `3gpp`.
+4. Upload endpoint — empty disables upload; recordings then stay on device.
+5. Background reliability — battery-optimization exemption and vendor autostart.
+
+## Build
+
+```bash
+./gradlew :app:assembleDebug          # APK in app/build/outputs/apk/debug/
+./gradlew :app:testDebugUnitTest      # unit tests
+./gradlew :app:installDebug           # to a connected device
+```
+
+`local.properties` must point at an SDK with platform 35 installed
+(`sdk.dir=...`).
 
 ## Repository layout
-This is a standard Android application repository. The app currently targets SDK 29 with a min of SDK 21 and a compile of SDK 31. All the app files are written in kotlin and the gradle scripts should be recently up to date as of the writing of this. The main app is composed of a few files
 
-* `Constants.kt` holds the constants for other parts of the program
-* `Status.kt` holds the status object for organizing data
-* `UI.kt` holds the compose UI for the settings page
-* `MainActivity.kt` holds the main thread of the application, which controls the settings page and starts and stops the recorder service
-* `AudioRecorderService.kt` holds the audio recorder service, which manages all the recording of audio and other sensors and the uploading of data to the main server
-  
-## Notes
-* Only briefly tested on a Nexus 4 running Android 5.1 and Android 10.
+* `Constants.kt` — preferences keys, actions, retention and segment tuning.
+* `Status.kt` — metadata attached to an upload.
+* `UI.kt` — Compose settings screen.
+* `MainActivity.kt` — permissions and the allowed service start path.
+* `AudioRecorderService.kt` — segment recording, foreground service, upload, retention.
+* `BootReceiver.kt` — sets the resume marker; never starts the service.
+* `DkmaHelper.kt` — dontkillmyapp.com vendor mapping and settings intents.
+
+## Tested
+
+Unit tests cover the vendor mapping and filename logic
+(`./gradlew :app:testDebugUnitTest`). The recording, boot and kill-resilience
+paths need a physical device; they cannot be exercised in an emulator
+(`adb shell am compat enable FGS_BOOT_COMPLETED_RESTRICTIONS <package>` simulates
+the Android 15 boot restriction).
+
+## License
+
+Unlicense, inherited from upstream.

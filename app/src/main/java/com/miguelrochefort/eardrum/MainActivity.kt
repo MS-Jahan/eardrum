@@ -3,170 +3,106 @@ package com.miguelrochefort.eardrum
 import android.Manifest
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.preference.PreferenceManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import pub.devrel.easypermissions.AfterPermissionGranted
-import pub.devrel.easypermissions.EasyPermissions
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import java.util.UUID
 
-
+/**
+ * Settings screen and the only place the recorder is started from while the app
+ * is visible. Starting a `microphone` foreground service from here is what makes
+ * Android 14+ accept it: the app is in use, so the while-in-use RECORD_AUDIO
+ * permission is in effect.
+ */
 class MainActivity : ComponentActivity() {
-    // Create variables for sharedPreferences reference and listener
+
     private var sharedPreferences: SharedPreferences? = null
-    private var listener: SharedPreferences.OnSharedPreferenceChangeListener =
-        SharedPreferences.OnSharedPreferenceChangeListener { sharedPreferences, key ->
-            // Currently when one preference changes this gets called for all
-            // of them, so make sure to start or stop only once
-            // TODO: look into why this is happening
-            if (key == "enable_recording") {
-                val enabled = sharedPreferences?.getBoolean("enable_recording", true)
-                if (enabled == true) {
-                    // Restart service to pass in new settings
-                    stopAudioRecorderService();
-                    startAudioRecorderService();
-                } else {
-                    stopAudioRecorderService();
-                }
-            }
-        }
-    // Create variable for sensorID (UUID)
     private lateinit var sensorID: String
 
+    private var enableRecording: Boolean = true
 
-    /*
-        Generate a new UUID for this phone if it doesn't exist already and
-        store it in the shared preferences
-     */
-    private fun getSensorID(): String {
-        var uuid = sharedPreferences?.getString(Constants.UUID_PREF_KEY, null)
-        if (uuid == null) {
-            uuid = UUID.randomUUID().toString()
-            sharedPreferences?.edit()?.putString(Constants.UUID_PREF_KEY, uuid)?.apply()
+    private val requestPermissions =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+            if (requiredRuntimePermissions().all { granted(it) }) startRecorderService()
         }
-        return uuid
-    }
 
+    private val listener =
+        SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+            if (key == Constants.PREF_ENABLE_RECORDING) {
+                enableRecording = prefs.getBoolean(Constants.PREF_ENABLE_RECORDING, true)
+                if (enableRecording) {
+                    if (requiredRuntimePermissions().all { granted(it) }) startRecorderService()
+                    else requestPermissions.launch(requiredRuntimePermissions().toTypedArray())
+                } else {
+                    stopRecorderService()
+                }
+            }
+            // Other keys (segment length, format, endpoint) are read by the service
+            // on every segment, so they need no restart.
+        }
 
-    /*
-        Standard onCreate, get ID, Preferences, and start ui
-     */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        sensorID = getSensorID()
         sharedPreferences = PreferenceManager.getDefaultSharedPreferences(this)
-        val ui = UI()
-
-        setContent {
-            ui.Scaffold_Main()
-        }
+        enableRecording = sharedPreferences?.getBoolean(Constants.PREF_ENABLE_RECORDING, true) ?: true
+        sensorID = getSensorID()
+        setContent { UI().Scaffold_Main() }
     }
 
-
-    /*
-        On start, check if permissions are granted, else don't do anything
-     */
     override fun onStart() {
         super.onStart()
-        val enabled = sharedPreferences?.getBoolean("enable_recording", true)
-        if (enabled == true)
-            startAudioRecorderServiceWithPermissions()
+        if (!enableRecording) return
+
+        // The alarm/boot path cannot legally start a microphone foreground service,
+        // so a pending resume is honoured here, with a visible activity.
+        sharedPreferences?.edit()?.putBoolean(Constants.PREF_RESUME_PENDING, false)?.apply()
+
+        val missing = requiredRuntimePermissions().filterNot { granted(it) }
+        if (missing.isEmpty()) startRecorderService() else requestPermissions.launch(missing.toTypedArray())
     }
-
-
-    /*
-        Previous application used EasyPermissions, possibly find new library or do it
-        native in the future
-     */
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        EasyPermissions.onRequestPermissionsResult(requestCode, permissions, grantResults, this)
-    }
-
-
-    @AfterPermissionGranted(Constants.RECORDING_PERMISSIONS)
-    private fun startAudioRecorderServiceWithPermissions() {
-        var perms = arrayOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.WRITE_EXTERNAL_STORAGE,
-            Manifest.permission.ACCESS_COARSE_LOCATION,
-            Manifest.permission.ACCESS_FINE_LOCATION,
-        )
-
-        /*
-            Android Q and above require background location permission, currently
-            this shows as a link in the permission dialog
-            Possibly change to directly go to that settings page in the future.
-            Also, we currently save data in application data folder, but if we want
-            to store somewhere else we need some other permissions and setup
-         */
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            perms = arrayOf(
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE,
-                Manifest.permission.ACCESS_COARSE_LOCATION,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_BACKGROUND_LOCATION,
-            )
-        }
-
-        if (EasyPermissions.hasPermissions(this, *perms)) {
-            startAudioRecorderService()
-        } else {
-            EasyPermissions.requestPermissions(
-                this,
-                getString(R.string.recording_permission_rationale),
-                Constants.RECORDING_PERMISSIONS,
-                *perms
-            )
-        }
-    }
-
-    /*
-        This starts the background service (actually a foreground service to handle audio recording)
-        and passes in all the settings in the intent. Additional settings can be passed in this way
-     */
-    private fun startAudioRecorderService() {
-        val intent = Intent(this, AudioRecorderService::class.java)
-        val recordingLength = sharedPreferences?.getFloat("recording_length", Constants.RECORDING_LENGTH)
-        val recordingInterval = sharedPreferences?.getFloat("recording_interval", Constants.RECORDING_INTERVAL)
-        val mediaFormat = sharedPreferences?.getString("media_format", Constants.MEDIA_FORMAT)
-        val apiEndpoint = sharedPreferences?.getString("api_endpoint", Constants.API_URL)
-        intent.putExtra("sensorID", sensorID)
-        intent.putExtra("recordingLength", recordingLength)
-        intent.putExtra("recordingInterval", recordingInterval)
-        intent.putExtra("mediaFormat", mediaFormat)
-        intent.putExtra("apiEndpoint", apiEndpoint)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
-    }
-
-
-    private fun stopAudioRecorderService() {
-        val intent = Intent(this, AudioRecorderService::class.java)
-        this.stopService(intent)
-    }
-
 
     override fun onResume() {
         super.onResume()
-        // Set up a listener whenever a key changes
         sharedPreferences?.registerOnSharedPreferenceChangeListener(listener)
     }
 
-
     override fun onPause() {
         super.onPause()
-        // Unregister the listener whenever a key changes
         sharedPreferences?.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    private fun getSensorID(): String {
+        val prefs = sharedPreferences ?: return UUID.randomUUID().toString()
+        return prefs.getString(Constants.UUID_PREF_KEY, null) ?: UUID.randomUUID().toString().also {
+            prefs.edit().putString(Constants.UUID_PREF_KEY, it).apply()
+        }
+    }
+
+    private fun requiredRuntimePermissions(): List<String> = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        if (sharedPreferences?.getString("api_endpoint", Constants.API_URL).isNullOrBlank().not()) {
+            // Location is metadata that only matters for uploads.
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    private fun granted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun startRecorderService() {
+        val intent = Intent(this, AudioRecorderService::class.java)
+            .setAction(Constants.ACTION_START_SEGMENT)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun stopRecorderService() {
+        stopService(Intent(this, AudioRecorderService::class.java))
     }
 }

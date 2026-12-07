@@ -1,6 +1,19 @@
 <resources>
     <string name="app_name">Eardrum</string>
-    <string name="recording_permission_rationale">Eardrum requires permission to record and save audio.</string>
+    <string name="recording_permission_rationale">Eardrum needs microphone access to record, and notification access so recording can continue in the background.</string>
     <string name="notification_title">Recording audio</string>
-    <string name="notification_text"></string>
+    <string name="notification_text">Foreground service active</string>
+    <string name="notification_channel">Recording</string>
+    <string name="notification_stop">Stop</string>
+    <string name="resume_title">Eardrum was not restarted</string>
+    <string name="resume_text">Android blocks microphone services from starting at boot. Tap to resume recording.</string>
+    <string name="battery_title">Background reliability</string>
+    <string name="battery_summary_ok">Battery optimization is disabled for Eardrum.</string>
+    <string name="battery_summary_bad">Eardrum may be killed in the background. Tap to fix.</string>
+    <string name="battery_dialog_title">Keep Eardrum alive</string>
+    <string name="battery_dialog_message">Android and some manufacturers stop background recorders to save power. Eardrum cannot override that; you can.\n\n1. Disable battery optimization for Eardrum.\n2. If a manufacturer-specific autostart screen opens, allow Eardrum to autostart.\n3. See the device entry on dontkillmyapp.com for anything left.</string>
+    <string name="battery_action_optimization">Disable battery optimization</string>
+    <string name="battery_action_autostart">Open vendor autostart settings</string>
+    <string name="battery_action_guide">Open dontkillmyapp.com</string>
+    <string name="manufacturer_note">Device: %1$s</string>
 </resources>
