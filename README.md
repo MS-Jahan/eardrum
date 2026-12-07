@@ -93,7 +93,9 @@ requested only when an endpoint is configured.
 ## Behaviour
 
 * Audio is written to `/storage/emulated/0/Android/data/com.miguelrochefort.eardrum/`
-  as `<UTC timestamp>.<ext>` (`ogg` for Opus, `mp4`, `3gpp`).
+  as `<local ISO-8601 timestamp with offset>.<ext>` (`ogg` for Opus, `mp4`,
+  `3gpp`). The timestamp uses the device's own timezone and carries its offset,
+  e.g. `2026-12-07T12:42:17+06:00.ogg` — matching the phone's clock, not UTC.
 * Segments are continuous while recording is enabled, including across screen-off.
 * Recording stops only when you turn it off in the app (or when a manufacturer's
   battery manager kills the process — see §4).
