@@ -44,7 +44,6 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 /**
@@ -244,8 +243,10 @@ class AudioRecorderService : Service() {
         File(getExternalFilesDir(null), "${timeStamp()}.${extensionFor(mediaString)}").absolutePath
 
     private fun timeStamp(): String {
-        val df = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-        df.timeZone = TimeZone.getTimeZone("UTC")
+        // Local device time, so a filename reads the same as the phone's clock.
+        // ISO-8601 with the numeric offset (e.g. 2026-12-07T12:38:09+06:00) instead of
+        // a literal 'Z', which would falsely claim UTC.
+        val df = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
         return df.format(Date())
     }
 
