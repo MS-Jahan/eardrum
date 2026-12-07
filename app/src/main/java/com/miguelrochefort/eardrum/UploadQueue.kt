@@ -108,15 +108,34 @@ object UploadQueue {
 
     // ------------------------------------------------------------------ the work
 
+    /** Identifies the endpoint a limit was measured against: server, bot and chat. */
+    private fun endpointFingerprint(prefs: android.content.SharedPreferences): String {
+        val base = prefs.getString(Constants.PREF_TELEGRAM_API_BASE, null)
+            .orEmpty().trim().trimEnd('/').ifBlank { Constants.DEFAULT_TELEGRAM_API_BASE }
+        // Only the numeric id of a token identifies the bot; the secret half must not
+        // be written to prefs a second time.
+        val bot = prefs.getString(Constants.PREF_TELEGRAM_TOKEN, null)
+            .orEmpty().substringBefore(':')
+        val chat = prefs.getString(Constants.PREF_TELEGRAM_CHAT_ID, null).orEmpty()
+        return "$base|$bot|$chat"
+    }
+
     /**
-     * Effective upload ceiling: the size Telegram last refused when it refused one,
-     * otherwise the documented [Constants.TELEGRAM_UPLOAD_LIMIT_BYTES].
+     * Effective upload ceiling for the configured endpoint: whatever Telegram last
+     * refused on *this* server/bot/chat, otherwise the documented
+     * [Constants.TELEGRAM_UPLOAD_LIMIT_BYTES].
+     *
+     * The limit is deliberately scoped to the endpoint. A ceiling learned against one
+     * server (a test server, say) is meaningless for another, and a stale value splits
+     * every upload into fragments that did not need splitting.
      */
     private fun currentLimit(context: Context): Long {
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val learned = prefs.getLong(Constants.PREF_TELEGRAM_LEARNED_LIMIT, 0L)
+        val measuredFor = prefs.getString(Constants.PREF_TELEGRAM_LEARNED_FOR, null)
+        val applies = measuredFor == endpointFingerprint(prefs)
         return learned
-            .takeIf { it >= Constants.MIN_LEARNABLE_LIMIT_BYTES }
+            .takeIf { applies && it >= Constants.MIN_LEARNABLE_LIMIT_BYTES }
             ?.coerceAtMost(Constants.TELEGRAM_UPLOAD_LIMIT_BYTES)
             ?: Constants.TELEGRAM_UPLOAD_LIMIT_BYTES
     }
@@ -136,9 +155,13 @@ object UploadQueue {
         val candidate = size / 2
         if (candidate < Constants.MIN_LEARNABLE_LIMIT_BYTES) return
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-        // Only ever tighten, so a single stray rejection cannot lower the ceiling.
+        // Only ever tighten for this endpoint, so a single stray rejection cannot lower
+        // the ceiling — but never inherit a value measured somewhere else.
         if (candidate >= currentLimit(context)) return
-        prefs.edit().putLong(Constants.PREF_TELEGRAM_LEARNED_LIMIT, candidate).apply()
+        prefs.edit()
+            .putLong(Constants.PREF_TELEGRAM_LEARNED_LIMIT, candidate)
+            .putString(Constants.PREF_TELEGRAM_LEARNED_FOR, endpointFingerprint(prefs))
+            .apply()
         Log.i(TAG, "Telegram refused $size bytes; lowering the upload limit to $candidate")
     }
 

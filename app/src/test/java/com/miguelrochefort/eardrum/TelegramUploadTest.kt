@@ -176,6 +176,57 @@ class TelegramPayloadTest {
     }
 }
 
+/**
+ * A ceiling belongs to the endpoint it was measured on. A limit learned against a test
+ * server once persisted forever and split every real upload into pieces — so the
+ * fingerprint has to change when the server, bot or chat does.
+ */
+class TelegramLimitScopeTest {
+
+    private fun fingerprint(base: String?, token: String?, chat: String?): String {
+        val normalised = base.orEmpty().trim().trimEnd('/')
+            .ifBlank { Constants.DEFAULT_TELEGRAM_API_BASE }
+        return "$normalised|${token.orEmpty().substringBefore(':')}|${chat.orEmpty()}"
+    }
+
+    @Test
+    fun changingTheServerInvalidatesTheLearnedLimit() {
+        val real = fingerprint(null, "1756626902:secretA", "-1005712786952")
+        val mock = fingerprint("http://127.0.0.1:8099", "111:TESTTOKEN", "777")
+        assertFalse(real == mock)
+    }
+
+    @Test
+    fun aNewBotOnTheSameServerInvalidatesIt() {
+        assertFalse(
+            fingerprint(null, "111:aaa", "1") == fingerprint(null, "222:bbb", "1")
+        )
+    }
+
+    @Test
+    fun theTokenSecretNeverEntersTheFingerprint() {
+        // The fingerprint is written to prefs, so the secret half of the token must not
+        // end up there a second time.
+        val a = fingerprint(null, "111:secretOne", "1")
+        val b = fingerprint(null, "111:secretTwo", "1")
+        assertEquals(a, b)
+        assertFalse(a.contains("secret"))
+    }
+
+    @Test
+    fun theSameEndpointKeepsItsLearnedLimit() {
+        assertEquals(
+            fingerprint(null, "111:x", "1"),
+            fingerprint("https://api.telegram.org/", "111:y", "1"),
+        )
+    }
+
+    @Test
+    fun anUnsetServerIsTelegramsOwn() {
+        assertTrue(fingerprint("", "1:a", "1").startsWith(Constants.DEFAULT_TELEGRAM_API_BASE))
+    }
+}
+
 /** The job store must round-trip, including a message with awkward characters. */
 class UploadJobStoreTest {
 

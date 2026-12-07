@@ -81,6 +81,14 @@ object Constants {
     const val PREF_TELEGRAM_LEARNED_LIMIT = "telegram_learned_limit"
 
     /**
+     * Which token/chat/server the learned limit was measured against. A ceiling is a
+     * property of the endpoint, not of the app: the limit learned from one bot or from
+     * a test server says nothing about another, so a mismatch invalidates it rather
+     * than letting a stale value split every later upload.
+     */
+    const val PREF_TELEGRAM_LEARNED_FOR = "telegram_learned_for"
+
+    /**
      * Floor on how small the upload limit may be learned or split down to. It exists to
      * stop a pathological loop, not to set a sensible target, so it is small: a limit
      * anywhere above this is honoured, which is what lets the app converge on a real
