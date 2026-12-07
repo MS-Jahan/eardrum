@@ -2,16 +2,26 @@ package com.miguelrochefort.eardrum
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults.topAppBarColors
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -19,6 +29,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import me.zhanghai.compose.preference.ListPreferenceType
@@ -27,6 +39,13 @@ import me.zhanghai.compose.preference.listPreference
 import me.zhanghai.compose.preference.preference
 import me.zhanghai.compose.preference.switchPreference
 import me.zhanghai.compose.preference.textFieldPreference
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Which page is showing. Two screens do not need a navigation library. */
+private enum class Screen { SETTINGS, JOBS }
 
 class UI {
 
@@ -34,6 +53,12 @@ class UI {
     @Preview
     @Composable
     fun Scaffold_Main() {
+        val context = LocalContext.current
+        var screen by remember { mutableStateOf(Screen.SETTINGS) }
+
+        // Pick up jobs left over from a previous run of the app.
+        LaunchedEffect(Unit) { UploadQueue.refresh(context) }
+
         Scaffold(
             topBar = {
                 TopAppBar(
@@ -41,16 +66,22 @@ class UI {
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         titleContentColor = MaterialTheme.colorScheme.primary,
                     ),
-                    title = { Text("Eardrum") }
+                    navigationIcon = {
+                        if (screen != Screen.SETTINGS) {
+                            IconButton(onClick = { screen = Screen.SETTINGS }) {
+                                Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                            }
+                        }
+                    },
+                    title = { Text(if (screen == Screen.SETTINGS) "Eardrum" else "Upload jobs") }
                 )
             },
         ) { innerPadding ->
-            Column(
-                modifier = Modifier.padding(innerPadding),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                SettingsPage()
+            Column(modifier = Modifier.padding(innerPadding)) {
+                when (screen) {
+                    Screen.SETTINGS -> SettingsPage(onOpenJobs = { screen = Screen.JOBS })
+                    Screen.JOBS -> JobsPage()
+                }
             }
         }
     }
@@ -62,10 +93,13 @@ class UI {
      * https://github.com/zhanghai/ComposePreference
      */
     @Composable
-    fun SettingsPage() {
+    fun SettingsPage(onOpenJobs: () -> Unit) {
         val context = LocalContext.current
         // Recomputed on every recomposition after returning from a settings screen.
         var dkma by remember { mutableStateOf(DkmaHelper.state(context)) }
+        val jobs by UploadQueue.jobs.collectAsState()
+        val active = jobs.count { it.state == UploadState.RUNNING || it.state == UploadState.PENDING }
+        val failed = jobs.count { it.state == UploadState.FAILED }
 
         ProvidePreferenceLocals {
             LazyColumn(modifier = Modifier.fillMaxSize()) {
@@ -100,11 +134,33 @@ class UI {
                     type = ListPreferenceType.DROPDOWN_MENU
                 )
                 textFieldPreference(
-                    key = Constants.PREF_API_ENDPOINT,
-                    defaultValue = Constants.API_URL,
-                    title = { Text(text = "Upload endpoint") },
-                    textToValue = { it },
-                    summary = { Text(text = it.ifBlank { "Disabled — recordings stay on device" }) }
+                    key = Constants.PREF_TELEGRAM_TOKEN,
+                    defaultValue = "",
+                    title = { Text(text = "Telegram bot token") },
+                    textToValue = { it.trim() },
+                    summary = { Text(text = mask(it)) }
+                )
+                textFieldPreference(
+                    key = Constants.PREF_TELEGRAM_CHAT_ID,
+                    defaultValue = "",
+                    title = { Text(text = "Telegram chat id") },
+                    textToValue = { it.trim() },
+                    summary = {
+                        Text(text = it.ifBlank { "Not set — recordings stay on device" })
+                    }
+                )
+                textFieldPreference(
+                    key = Constants.PREF_TELEGRAM_API_BASE,
+                    defaultValue = Constants.DEFAULT_TELEGRAM_API_BASE,
+                    title = { Text(text = "Telegram API base URL") },
+                    textToValue = { it.trim() },
+                    summary = {
+                        Text(
+                            text = if (it.isBlank() || it == Constants.DEFAULT_TELEGRAM_API_BASE)
+                                "api.telegram.org (50 MB limit)"
+                            else "$it (self-hosted: up to 2000 MB)"
+                        )
+                    }
                 )
                 // The whole dontkillmyapp.com problem in one row.
                 preference(
@@ -127,7 +183,92 @@ class UI {
                         }
                     }
                 )
+                preference(
+                    key = "upload_jobs",
+                    title = { Text(text = "Upload jobs") },
+                    summary = {
+                        Text(
+                            text = when {
+                                jobs.isEmpty() -> "Nothing uploaded yet"
+                                else -> "$active in progress, $failed failed, ${jobs.size} total"
+                            }
+                        )
+                    },
+                    onClick = onOpenJobs
+                )
+            }
+        }
+    }
+
+    /** Upload history: what is running, what worked, what failed, and why. */
+    @Composable
+    fun JobsPage() {
+        val context = LocalContext.current
+        val jobs by UploadQueue.jobs.collectAsState()
+
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            if (jobs.isEmpty()) {
+                item {
+                    Text(
+                        text = "No upload jobs yet.",
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+            items(jobs, key = { it.id }) { job ->
+                Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text(
+                        text = job.fileName,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${job.state} · ${formatSize(job.sizeBytes)} · tries ${job.attempts}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = job.message.ifBlank { "—" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (job.state == UploadState.FAILED) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = formatTime(job.updatedAt),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // Retrying needs the recording still on disk.
+                        if (job.state != UploadState.RUNNING &&
+                            File(context.getExternalFilesDir(null), job.id).exists()
+                        ) {
+                            TextButton(onClick = { UploadQueue.retry(context, job.id) }) {
+                                Text("Retry")
+                            }
+                        }
+                        TextButton(onClick = { UploadQueue.forget(context, job.id) }) {
+                            Text("Dismiss")
+                        }
+                    }
+                }
             }
         }
     }
 }
+
+/** Never show a bot token in the clear. */
+private fun mask(token: String): String = when {
+    token.isBlank() -> "Not set — uploads disabled"
+    token.length <= 8 -> "••••"
+    else -> token.take(4) + "…" + token.takeLast(4)
+}
+
+private fun formatSize(bytes: Long): String = when {
+    bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / 1024.0 / 1024.0)
+    bytes >= 1024 -> "${bytes / 1024} KB"
+    else -> "$bytes B"
+}
+
+private fun formatTime(epochMs: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(epochMs))

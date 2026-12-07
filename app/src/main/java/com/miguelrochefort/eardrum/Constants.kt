@@ -4,8 +4,6 @@ package com.miguelrochefort.eardrum
  * Constants shared by the activity, the service and the boot receiver.
  */
 object Constants {
-    /** Upload is opt-in: an empty endpoint means "record locally only". */
-    const val API_URL = ""
     const val MEDIA_FORMAT = "opus"
 
     /** Segment lengths offered in Settings, in minutes. */
@@ -39,7 +37,16 @@ object Constants {
     const val PREF_SEGMENT_MINUTES = "segment_minutes"
     const val PREF_RETENTION_DAYS = "retention_days"
     const val PREF_MEDIA_FORMAT = "media_format"
-    const val PREF_API_ENDPOINT = "api_endpoint"
+    const val PREF_TELEGRAM_TOKEN = "telegram_bot_token"
+    const val PREF_TELEGRAM_CHAT_ID = "telegram_chat_id"
+
+    /**
+     * Bot API base URL. Defaults to Telegram's own host; point it at a self-hosted
+     * `telegram-bot-api` server to lift the 50 MB upload ceiling to 2000 MB. It is also
+     * the seam that lets the upload path be exercised against a local server.
+     */
+    const val PREF_TELEGRAM_API_BASE = "telegram_api_base"
+    const val DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 
     // Service actions
     const val ACTION_START_SEGMENT = "com.miguelrochefort.eardrum.action.START_SEGMENT"
@@ -52,6 +59,37 @@ object Constants {
      * many milliseconds before the current one ends to hide the seam.
      */
     const val SEGMENT_OVERLAP_MS = 5 * 1000L
+
+    // ---------------------------------------------------------------- Telegram upload
+
+    /**
+     * Upload budget per file, in bytes: 50 MB, the documented `multipart/form-data`
+     * ceiling for `sendDocument`.
+     *
+     * Telegram reserves the right to change it, so this is only an initial estimate.
+     * When Telegram rejects a file as too large the app splits it and retries, and
+     * tightens [PREF_TELEGRAM_LEARNED_LIMIT] to the size it just rejected — so the
+     * effective limit is learned from the server rather than trusted from this
+     * constant. See [UploadQueue].
+     */
+    const val TELEGRAM_UPLOAD_LIMIT_BYTES = 50L * 1024 * 1024
+
+    /**
+     * The largest size Telegram has actually refused, learned whenever it answers 413.
+     * Unset until a rejection happens; never trusted above [TELEGRAM_UPLOAD_LIMIT_BYTES].
+     */
+    const val PREF_TELEGRAM_LEARNED_LIMIT = "telegram_learned_limit"
+
+    /**
+     * Floor on how small the upload limit may be learned or split down to. It exists to
+     * stop a pathological loop, not to set a sensible target, so it is small: a limit
+     * anywhere above this is honoured, which is what lets the app converge on a real
+     * ceiling that is far below the documented one.
+     */
+    const val MIN_LEARNABLE_LIMIT_BYTES = 64L * 1024
+
+    /** How many times one file may be split further in response to a 413. */
+    const val MAX_SPLIT_DEPTH = 8
 
     /** Label for a segment-length choice, e.g. "5 min" or "2 hours". */
     fun segmentLabel(minutes: Int): String = when {

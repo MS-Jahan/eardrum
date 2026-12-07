@@ -27,9 +27,10 @@
     <!-- Ask the user to exempt the app from battery optimization (dontkillmyapp.com). -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!--
+        No location permissions: they existed only to attach coordinates to uploads to
+        the old custom endpoint. Uploads now go to Telegram as plain documents.
+    -->
 
     <application
         android:allowBackup="false"

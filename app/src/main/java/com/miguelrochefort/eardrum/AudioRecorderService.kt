@@ -9,15 +9,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
 import android.media.MediaRecorder
-import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -29,17 +24,6 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelChildren
-import kotlinx.coroutines.launch
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.asRequestBody
-import okhttp3.Response
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -57,9 +41,6 @@ import java.util.concurrent.TimeUnit
  */
 class AudioRecorderService : Service() {
 
-    private val job = SupervisorJob()
-    private val scope = CoroutineScope(Dispatchers.IO + job)
-
     private lateinit var thread: HandlerThread
     private lateinit var handler: Handler
     private var wakeLock: PowerManager.WakeLock? = null
@@ -72,10 +53,6 @@ class AudioRecorderService : Service() {
     private var segmentLengthMs: Long = TimeUnit.MINUTES.toMillis(1)
 
     private val prefs: SharedPreferences by lazy { PreferenceManager.getDefaultSharedPreferences(this) }
-
-    private var locationManager: LocationManager? = null
-    private var currentLocation: Location? = null
-    private val locationListener = LocationListener { currentLocation = it }
 
     private val rotateSegment = Runnable { rotate() }
 
@@ -92,7 +69,6 @@ class AudioRecorderService : Service() {
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "eardrum:recording")
         wakeLock?.setReferenceCounted(false)
 
-        locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager?
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -119,7 +95,6 @@ class AudioRecorderService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        job.cancelChildren()
         if (::handler.isInitialized) {
             handler.removeCallbacksAndMessages(null)
             handler.post { teardownRecorder() }
@@ -247,7 +222,6 @@ class AudioRecorderService : Service() {
     private fun teardownRecorder() {
         stopSegment()
         releaseWakeLock()
-        locationManager?.removeUpdates(locationListener)
     }
 
     private fun newRecorder(): MediaRecorder =
@@ -267,58 +241,19 @@ class AudioRecorderService : Service() {
     // ------------------------------------------------------------------ upload / retention
 
     private fun onSegmentFinished(path: String) {
-        val endpoint = prefs.getString(Constants.PREF_API_ENDPOINT, Constants.API_URL).orEmpty()
         val file = File(path)
         if (!file.exists() || file.length() == 0L) {
             file.delete()
             return
         }
-        if (endpoint.isNotBlank() && ContextCompat.checkSelfPermission(
-                this, Manifest.permission.INTERNET
-            ) == PackageManager.PERMISSION_GRANTED
+        // Hand it to Telegram when configured. The recorder never depends on this
+        // succeeding: a failed upload keeps the file and shows up in Jobs.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.INTERNET) ==
+            PackageManager.PERMISSION_GRANTED
         ) {
-            uploadSegment(file, endpoint)
+            UploadQueue.enqueue(this, file)
         }
         pruneOldRecords()
-    }
-
-    /**
-     * Uploads one finished segment. The local file is deleted only after a
-     * successful response, so a dead endpoint never costs a recording.
-     */
-    private fun uploadSegment(file: File, endpoint: String) {
-        val status = captureStatus(file)
-        val mediaType = mediaString.toMediaType()
-        scope.launch {
-            try {
-                val body = MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("sensor_id", status.sensorID)
-                    .addFormDataPart("timestamp", status.timestamp)
-                    .addFormDataPart("lat", status.lat.toString())
-                    .addFormDataPart("lon", status.lon.toString())
-                    .addFormDataPart("accuracy", status.accuracy.toString())
-                    .addFormDataPart("battery", status.battery.toString())
-                    .addFormDataPart("temperature", status.temperature.toString())
-                    .addFormDataPart("audio_file", file.name, file.asRequestBody(mediaType))
-                    .build()
-                val request = Request.Builder()
-                    .url(endpoint)
-                    .addHeader("accept", "application/json")
-                    .addHeader("Accept-Encoding", "identity")
-                    .post(body)
-                    .build()
-                OkHttpClient().newCall(request).execute().use { response: Response ->
-                    if (response.isSuccessful) {
-                        file.delete()
-                    } else {
-                        Log.e(TAG, "Upload failed with ${response.code}; keeping ${file.name}")
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Upload failed; keeping ${file.name}", e)
-            }
-        }
     }
 
     /**
@@ -331,77 +266,28 @@ class AudioRecorderService : Service() {
      */
     private fun pruneOldRecords() {
         val dir = getExternalFilesDir(null) ?: return
-        val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.contains("-part") }
+            ?.sortedBy { it.lastModified() } ?: return
         val cutoff = System.currentTimeMillis() - retentionMillis(
             prefs.getInt(Constants.PREF_RETENTION_DAYS, Constants.DEFAULT_RETENTION_DAYS)
         )
         files.filter { it.lastModified() < cutoff }.forEach { it.delete() }
 
         if (Constants.MAX_STORED_FILES > 0) {
-            val remaining = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() } ?: return
+            val remaining = dir.listFiles()?.filter { it.isFile && !it.name.contains("-part") }
+                ?.sortedBy { it.lastModified() } ?: return
             val excess = remaining.size - Constants.MAX_STORED_FILES
             if (excess > 0) remaining.take(excess).forEach { it.delete() }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun captureStatus(file: File): Status {
-        var lat = 0f
-        var lon = 0f
-        var accuracy = 0f
-        val granted = hasLocationPermission()
-        val location = if (granted) {
-            runCatching {
-                locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                    ?: locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            }.getOrNull()
-        } else {
-            null
-        } ?: currentLocation
-        location?.let {
-            lat = it.latitude.toFloat()
-            lon = it.longitude.toFloat()
-            accuracy = it.accuracy
-        }
-
-        val batteryStatus = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val battery = batteryStatus?.let {
-            val level = it.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = it.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-            if (scale > 0) level * 100f / scale else 0f
-        } ?: 0f
-        val temperature = batteryStatus
-            ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1)
-            ?.takeIf { it > 0 }?.div(10.0) ?: 0.0
-
-        return Status(
-            sensorID = prefs.getString(Constants.UUID_PREF_KEY, "unknown") ?: "unknown",
-            timestamp = file.nameWithoutExtension,
-            lat = lat,
-            lon = lon,
-            accuracy = accuracy,
-            battery = battery,
-            temperature = temperature
-        )
-    }
-
-    @SuppressLint("MissingPermission")
     private fun registerLocationUpdates() {
-        if (!hasLocationPermission()) return
-        try {
-            if (locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
-                locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60_000L, 0f, locationListener)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Location updates unavailable", e)
-        }
+        // No-op since uploads moved to Telegram. Location was metadata for the old
+        // custom endpoint and is not sent anywhere now; asking for location
+        // permissions for nothing would be worse than dropping the feature.
+        return
     }
-
-    private fun hasLocationPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
-            PackageManager.PERMISSION_GRANTED
 
     // ------------------------------------------------------------------ foreground
 

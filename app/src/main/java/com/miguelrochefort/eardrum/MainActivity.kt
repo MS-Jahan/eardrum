@@ -92,11 +92,6 @@ class MainActivity : ComponentActivity() {
     private fun requiredRuntimePermissions(): List<String> = buildList {
         add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
-        if (sharedPreferences?.getString(Constants.PREF_API_ENDPOINT, Constants.API_URL).isNullOrBlank().not()) {
-            // Location is metadata that only matters for uploads.
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
     }
 
     private fun granted(permission: String): Boolean =

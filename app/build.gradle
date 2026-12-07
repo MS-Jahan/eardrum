@@ -27,6 +27,10 @@ android {
     buildFeatures {
         compose true
     }
+    testOptions {
+        // Stubs android.util.Log etc. so pure logic can be unit-tested on the JVM.
+        unitTests.returnDefaultValues = true
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

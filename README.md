@@ -92,12 +92,24 @@ autostart screen. This fork adds:
 compiler plugin), Java 17. Upstream's `targetSdk 29` was the reason all of the
 above went unnoticed.
 
-### 7. Upload is opt-in
+### 7. Upload to Telegram, opt-in
 
-The inherited default endpoint is a dead university host, and uploads made the
-app report nothing while silently failing. The default endpoint is now empty
-(record locally only); set it in Settings to upload. Location permissions are
-requested only when an endpoint is configured.
+The inherited default endpoint was a dead university host, so uploads reported
+nothing while silently failing. Upload is now Telegram (Bot API `sendDocument`),
+off until a bot token and chat id are set; with them empty, recordings stay on
+the device.
+
+* Recordings are sent verbatim, as documents, so no container is transcoded or
+  rejected for being unsupported.
+* A recording larger than the upload ceiling is split at Ogg page boundaries —
+  a byte copy, so nothing is re-encoded and no audio is lost. The cut is moved
+  to the nearest silence, so a word is not torn in half.
+* The ceiling is not hardcoded. If Telegram refuses a file as too large the app
+  halves its working limit, splits further and retries, so it converges on
+  whatever the server actually allows — including the 2000 MB of a self-hosted
+  `telegram-bot-api` (set the API base URL in Settings).
+* Uploading never deletes the recording: only temporary parts go, so Retry
+  always has something to send and retention decides when audio is deleted.
 
 ## Behaviour
 
@@ -108,6 +120,8 @@ requested only when an endpoint is configured.
 * Segments are continuous while recording is enabled, including across screen-off.
 * Recording stops only when you turn it off in the app (or when a manufacturer's
   battery manager kills the process — see §4).
+* Recordings older than the retention setting are deleted automatically (default
+  7 days), both when a segment ends and when the app opens.
 
 ## Limitations (what no app can fix)
 
@@ -122,10 +136,19 @@ requested only when an endpoint is configured.
 ## Settings
 
 1. Enable recording — start/stop the recorder.
-2. Segment length — minutes per audio file (0.5–5).
-3. Media format — `opus` (default, smallest), `mp4`, `3gpp`.
-4. Upload endpoint — empty disables upload; recordings then stay on device.
-5. Background reliability — battery-optimization exemption and vendor autostart.
+2. Segment length — 1 min to 2 hours per audio file.
+3. Media format — `opus` (default, smallest), `mp4`, `3gpp`. Only `opus` can be
+   split, so use it if recordings must exceed the upload ceiling.
+4. Delete recordings after — 1 to 90 days.
+5. Telegram bot token / chat id — empty disables upload.
+6. Telegram API base URL — default `https://api.telegram.org`; point it at a
+   self-hosted server to raise the 50 MB ceiling to 2000 MB.
+7. Background reliability — battery-optimization exemption and vendor autostart.
+8. Upload jobs — per-recording state, with Retry and Dismiss.
+
+Changes apply immediately: the service re-reads settings on every start, so
+retention takes effect at once and a new segment length on the next segment. No
+restart is needed.
 
 ## Build
 
@@ -141,17 +164,22 @@ requested only when an endpoint is configured.
 ## Repository layout
 
 * `Constants.kt` — preferences keys, actions, retention and segment tuning.
-* `Status.kt` — metadata attached to an upload.
 * `UI.kt` — Compose settings screen.
 * `MainActivity.kt` — permissions and the allowed service start path.
-* `AudioRecorderService.kt` — segment recording, foreground service, upload, retention.
+* `AudioRecorderService.kt` — segment recording, foreground service, retention.
+* `AudioSplitter.kt` — Ogg page-boundary splitting, cut placed on silence.
+* `TelegramClient.kt` — Bot API `sendDocument`, and recognising "too large".
+* `UploadQueue.kt` — upload queue, retry, and learning the real size ceiling.
+* `UploadJob.kt` — upload job records and their on-disk store.
 * `BootReceiver.kt` — sets the resume marker; never starts the service.
 * `DkmaHelper.kt` — dontkillmyapp.com vendor mapping and settings intents.
 
 ## Tested
 
-Unit tests cover the vendor mapping and filename logic
-(`./gradlew :app:testDebugUnitTest`). The recording, boot and kill-resilience
+Unit tests cover the vendor mapping, filename logic, the upload-limit and retry
+decision, and the splitter — including a real Ogg recording that is split and
+checked page by page for valid CRCs, header re-emission, rebased timestamps and
+an exact partition of the original audio (`./gradlew :app:testDebugUnitTest`). The recording, boot and kill-resilience
 paths need a physical device; they cannot be exercised in an emulator
 (`adb shell am compat enable FGS_BOOT_COMPLETED_RESTRICTIONS <package>` simulates
 the Android 15 boot restriction).
