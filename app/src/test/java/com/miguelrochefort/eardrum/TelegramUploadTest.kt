@@ -260,3 +260,20 @@ class UploadJobStoreTest {
         assertEquals(null, UploadJobStore.parse("a\tNOT_A_STATE\t1\t2\t3"))
     }
 }
+
+/** Splitting must never remove the recording: retention owns that, not the uploader. */
+class SplitterKeepsOriginalTest {
+
+    @Test
+    fun splittingLeavesTheOriginalRecordingOnDisk() {
+        val source = File.createTempFile("eardrum-keep", ".ogg")
+        source.deleteOnExit()
+        source.writeBytes(javaClass.getResourceAsStream("/sample.ogg")!!.use { it.readBytes() })
+
+        val pieces = AudioSplitter(limitBytes = 12_000).split(source)
+
+        assertTrue("expected a real split", pieces.size >= 2)
+        assertTrue("original was deleted", source.exists())
+        pieces.forEach { it.delete() }
+    }
+}

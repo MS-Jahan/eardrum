@@ -42,8 +42,9 @@ class AudioSplitter(private val limitBytes: Long) {
 
     /**
      * Returns upload-ready files. When the recording already fits it is returned
-     * untouched; otherwise the returned files are its pieces and the caller owns both
-     * the pieces and the original, which is deleted here.
+     * untouched; otherwise the returned files are its pieces. The original is never
+     * deleted here: it is the recording, and retention owns its removal. Only the
+     * intermediate parts this method creates while recursing are removed.
      */
     fun split(file: File): List<File> {
         if (file.length() <= limitBytes) return listOf(file)
@@ -89,9 +90,11 @@ class AudioSplitter(private val limitBytes: Long) {
             return listOf(file)
         }
 
-        // The file just split is superseded by its two parts.
-        file.delete()
-        return splitRecursive(first, depth + 1) + splitRecursive(second, depth + 1)
+        val pieces = splitRecursive(first, depth + 1) + splitRecursive(second, depth + 1)
+        // An intermediate part (depth > 0) was created here and is superseded by its
+        // pieces. The top-level recording (depth 0) is left alone.
+        if (depth > 0) file.delete()
+        return pieces
     }
 
     // ------------------------------------------------------------------ page plumbing

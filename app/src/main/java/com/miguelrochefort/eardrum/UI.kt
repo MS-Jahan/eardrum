@@ -109,12 +109,31 @@ class UI {
                     title = { Text(text = "Enable recording") },
                     summary = { Text(text = if (it) "On" else "Off") }
                 )
+                switchPreference(
+                    key = Constants.PREF_UPLOAD_ON_MOBILE,
+                    defaultValue = false,
+                    title = { Text(text = "Upload on mobile data") },
+                    summary = {
+                        Text(
+                            text = if (it) "On: uploads also use mobile data"
+                            else "Off: uploads wait for Wi-Fi"
+                        )
+                    }
+                )
                 listPreference(
                     key = Constants.PREF_SEGMENT_MINUTES,
                     defaultValue = Constants.DEFAULT_SEGMENT_MINUTES,
                     values = Constants.SEGMENT_MINUTES_CHOICES,
                     title = { Text(text = "Segment length") },
                     summary = { Text(text = Constants.segmentLabel(it)) },
+                    type = ListPreferenceType.DROPDOWN_MENU
+                )
+                listPreference(
+                    key = Constants.PREF_AUDIO_CHANNELS,
+                    defaultValue = Constants.DEFAULT_AUDIO_CHANNELS,
+                    values = Constants.AUDIO_CHANNEL_CHOICES,
+                    title = { Text(text = "Channels") },
+                    summary = { Text(text = Constants.channelsLabel(it)) },
                     type = ListPreferenceType.DROPDOWN_MENU
                 )
                 listPreference(
@@ -162,26 +181,39 @@ class UI {
                         )
                     }
                 )
-                // The whole dontkillmyapp.com problem in one row.
+                // Background survival is three separate steps, each opening its own screen.
                 preference(
-                    key = "battery_reliability",
-                    title = { Text(text = context.getString(R.string.battery_title)) },
+                    key = "battery_unrestricted",
+                    title = { Text(text = "Battery: allow background use") },
                     summary = {
-                        val text = context.getString(R.string.manufacturer_note, dkma.manufacturer) + " " +
-                            context.getString(
-                                if (dkma.batteryOptimizationIgnored) R.string.battery_summary_ok
-                                else R.string.battery_summary_bad
-                            )
-                        Text(text = text)
+                        Text(
+                            text = if (dkma.batteryOptimizationIgnored)
+                                "Exempt from battery optimization (on)"
+                            else "Not exempt. Tap, then choose Allow / Don't optimize"
+                        )
                     },
                     onClick = {
+                        DkmaHelper.requestIgnoreBatteryOptimizations(context)
                         dkma = DkmaHelper.state(context)
-                        if (!dkma.batteryOptimizationIgnored) {
-                            DkmaHelper.requestIgnoreBatteryOptimizations(context)
-                        } else {
-                            DkmaHelper.openAutostartSettings(context)
-                        }
                     }
+                )
+                preference(
+                    key = "vendor_autostart",
+                    title = { Text(text = "Autostart / protected apps") },
+                    summary = {
+                        Text(
+                            text = (dkma.vendor?.let { "${dkma.manufacturer}: " } ?: "") +
+                                "Tap to open the screen, then turn Eardrum on " +
+                                "(Autostart, Protected apps, or Never sleeping)."
+                        )
+                    },
+                    onClick = { DkmaHelper.openAutostartSettings(context) }
+                )
+                preference(
+                    key = "device_guide",
+                    title = { Text(text = "Device guide") },
+                    summary = { Text(text = "Step-by-step for ${dkma.manufacturer} (dontkillmyapp.com)") },
+                    onClick = { DkmaHelper.openDkma(context) }
                 )
                 preference(
                     key = "upload_jobs",

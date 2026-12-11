@@ -1,7 +1,6 @@
 package com.miguelrochefort.eardrum
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -69,6 +68,7 @@ class AudioRecorderService : Service() {
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "eardrum:recording")
         wakeLock?.setReferenceCounted(false)
 
+        UploadQueue.install(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -88,6 +88,8 @@ class AudioRecorderService : Service() {
         // (segment length, retention) is in force immediately.
         applySettings()
         startIfNeeded()
+        // Resume any upload that was waiting for a network, e.g. after a restart.
+        UploadQueue.drain(this)
         // START_STICKY: if the OS kills the process it restarts the service with a
         // null intent, and we resume with whatever settings are in effect.
         return START_STICKY
@@ -109,7 +111,6 @@ class AudioRecorderService : Service() {
 
     private fun startIfNeeded() {
         if (isRecording) return
-        registerLocationUpdates()
         handler.post {
             startSegment()
             scheduleRotation()
@@ -153,6 +154,25 @@ class AudioRecorderService : Service() {
         }
 
         val format = prefs.getString(Constants.PREF_MEDIA_FORMAT, Constants.MEDIA_FORMAT) ?: Constants.MEDIA_FORMAT
+        // AMR (3gpp) is mono-only, so stereo applies to Opus and mp4 only.
+        val wantStereo = format != "3gpp" &&
+            Constants.channelCount(prefs.getString(Constants.PREF_AUDIO_CHANNELS, Constants.DEFAULT_AUDIO_CHANNELS)) == 2
+        if (startWith(format, wantStereo)) return
+        // Some devices refuse stereo for a format. Try mono in the same format before
+        // giving up on the format, so one stereo refusal does not change the user's format.
+        if (wantStereo && startWith(format, stereo = false)) return
+        // One retry with the format every device supports.
+        if (format != "3gpp") {
+            Log.e(TAG, "Could not start segment with format '$format'; falling back to 3gpp")
+            prefs.edit().putString(Constants.PREF_MEDIA_FORMAT, "3gpp").apply()
+            startSegment()
+        } else {
+            stopSelf()
+        }
+    }
+
+    /** Prepares and starts one segment in [format]. Returns false, with nothing left running, on failure. */
+    private fun startWith(format: String, stereo: Boolean): Boolean {
         val candidate = newRecorder()
         try {
             candidate.setAudioSource(MediaRecorder.AudioSource.MIC)
@@ -169,13 +189,9 @@ class AudioRecorderService : Service() {
                 candidate.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
                 mediaString = "audio/opus"
             }
-            try {
-                candidate.setAudioChannels(2)
-            } catch (e: Exception) {
-                Log.w(TAG, "Stereo not supported, continuing in mono", e)
-            }
-            candidate.setAudioEncodingBitRate(128_000)
-            candidate.setAudioSamplingRate(48_000)
+            candidate.setAudioChannels(if (stereo) 2 else 1)
+            candidate.setAudioEncodingBitRate(Constants.bitrateFor(stereo))
+            candidate.setAudioSamplingRate(Constants.SAMPLING_RATE_HZ)
             val path = newFilePath()
             candidate.setOutputFile(path)
             candidate.prepare()
@@ -184,16 +200,11 @@ class AudioRecorderService : Service() {
             currentPath = path
             isRecording = true
             updateNotification(path)
+            return true
         } catch (e: Exception) {
-            Log.e(TAG, "Could not start segment with format '$format'", e)
+            Log.e(TAG, "Could not start ${if (stereo) "stereo" else "mono"} segment in '$format'", e)
             candidate.release()
-            // One retry with the format every device supports.
-            if (format != "3gpp") {
-                prefs.edit().putString(Constants.PREF_MEDIA_FORMAT, "3gpp").apply()
-                startSegment()
-            } else {
-                stopSelf()
-            }
+            return false
         }
     }
 
@@ -247,7 +258,7 @@ class AudioRecorderService : Service() {
             return
         }
         // Hand it to Telegram when configured. The recorder never depends on this
-        // succeeding: a failed upload keeps the file and shows up in Jobs.
+        // succeeding: a failed or deferred upload keeps the file and shows up in Jobs.
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.INTERNET) ==
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -257,8 +268,9 @@ class AudioRecorderService : Service() {
     }
 
     /**
-     * Enforces retention: deletes recordings older than the configured window, plus
-     * the [Constants.MAX_STORED_FILES] count guard when it is enabled.
+     * Enforces retention: deletes recordings older than the configured window, except
+     * those still waiting to upload. Only recording files are considered, never the
+     * upload job list or split parts.
      *
      * Called after every finished segment and once on service start, so lowering the
      * retention setting takes effect immediately rather than only when a new
@@ -266,28 +278,22 @@ class AudioRecorderService : Service() {
      */
     private fun pruneOldRecords() {
         val dir = getExternalFilesDir(null) ?: return
-        val files = dir.listFiles()?.filter { it.isFile && !it.name.contains("-part") }
-            ?.sortedBy { it.lastModified() } ?: return
         val cutoff = System.currentTimeMillis() - retentionMillis(
             prefs.getInt(Constants.PREF_RETENTION_DAYS, Constants.DEFAULT_RETENTION_DAYS)
         )
-        files.filter { it.lastModified() < cutoff }.forEach { it.delete() }
-
-        if (Constants.MAX_STORED_FILES > 0) {
-            val remaining = dir.listFiles()?.filter { it.isFile && !it.name.contains("-part") }
-                ?.sortedBy { it.lastModified() } ?: return
-            val excess = remaining.size - Constants.MAX_STORED_FILES
-            if (excess > 0) remaining.take(excess).forEach { it.delete() }
+        // A recording still waiting for its upload is kept, even past the window: deleting
+        // it would lose audio the user chose to send. Storage grows until Wi-Fi returns.
+        val pending = UploadJobStore.load(dir)
+            .filter { it.state == UploadState.PENDING || it.state == UploadState.RUNNING }
+            .map { it.id }
+            .toSet()
+        dir.listFiles()?.forEach { file ->
+            if (isRecording(file) && file.name !in pending && file.lastModified() < cutoff) file.delete()
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun registerLocationUpdates() {
-        // No-op since uploads moved to Telegram. Location was metadata for the old
-        // custom endpoint and is not sent anywhere now; asking for location
-        // permissions for nothing would be worse than dropping the feature.
-        return
-    }
+    private fun isRecording(file: File): Boolean =
+        file.isFile && file.extension.lowercase() in RECORDING_EXTENSIONS && !file.name.contains("-part")
 
     // ------------------------------------------------------------------ foreground
 
@@ -389,6 +395,7 @@ class AudioRecorderService : Service() {
         private const val NOTIFICATION_ID = 2
         private const val MEDIA_3GPP = "audio/3gpp"
         private const val WAKE_LOCK_SLACK_MS = 60 * 1000L
+        private val RECORDING_EXTENSIONS = setOf("ogg", "mp4", "3gpp")
 
         /**
          * Segment length in milliseconds. Clamped to [Constants.MAX_SEGMENT_MINUTES]:

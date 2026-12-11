@@ -37,13 +37,6 @@ class TelegramClient(
     /** Trailing slashes are stripped so a hand-typed base URL still forms a valid path. */
     private val base = baseUrl.trim().trimEnd('/').ifBlank { Constants.DEFAULT_TELEGRAM_API_BASE }
 
-    private val http = OkHttpClient.Builder()
-        // A 20 MB body over a slow mobile link needs more than the default timeouts.
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.MINUTES)
-        .readTimeout(2, TimeUnit.MINUTES)
-        .build()
-
     /**
      * Uploads one file as a document, with [caption] describing where it came from.
      * Chunked encoding is avoided (`Accept-Encoding: identity`, known body length) so
@@ -103,6 +96,17 @@ class TelegramClient(
 
     companion object {
         private const val TAG = "Eardrum"
+
+        /**
+         * One client for the whole process. OkHttp pools connections per client, so a new
+         * client per upload pass threw away the TLS session and connection every time.
+         */
+        private val http: OkHttpClient = OkHttpClient.Builder()
+            // A 20 MB body over a slow mobile link needs more than the default timeouts.
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.MINUTES)
+            .readTimeout(2, TimeUnit.MINUTES)
+            .build()
 
         fun isConfigured(token: String?, chatId: String?): Boolean =
             !token.isNullOrBlank() && !chatId.isNullOrBlank()

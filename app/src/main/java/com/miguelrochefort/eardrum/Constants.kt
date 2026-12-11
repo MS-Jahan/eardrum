@@ -6,11 +6,38 @@ package com.miguelrochefort.eardrum
 object Constants {
     const val MEDIA_FORMAT = "opus"
 
+    /**
+     * Capture layout, chosen in Settings. Mono is the default: one channel is what a
+     * phone microphone gives, and it halves the bytes. Stereo doubles the bitrate.
+     */
+    const val CHANNELS_MONO = "mono"
+    const val CHANNELS_STEREO = "stereo"
+    val AUDIO_CHANNEL_CHOICES = listOf(CHANNELS_MONO, CHANNELS_STEREO)
+    const val DEFAULT_AUDIO_CHANNELS = CHANNELS_MONO
+
+    const val SAMPLING_RATE_HZ = 48_000
+
+    /** Opus bitrate for a layout: 32 kbps mono, 64 kbps stereo (same quality per channel). */
+    fun bitrateFor(stereo: Boolean): Int = if (stereo) 64_000 else 32_000
+
+    /** Channel count for a stored setting; anything unrecognised is mono. */
+    fun channelCount(choice: String?): Int = if (choice == CHANNELS_STEREO) 2 else 1
+
+    /** Label for a layout in Settings. */
+    fun channelsLabel(choice: String): String = when (choice) {
+        CHANNELS_STEREO -> "Stereo: 2x storage and upload data, slightly more battery"
+        else -> "Mono: lowest storage, upload data and battery use"
+    }
+
     /** Segment lengths offered in Settings, in minutes. */
     val SEGMENT_MINUTES_CHOICES = listOf(1, 2, 5, 10, 15, 30, 45, 60, 90, 120)
 
-    /** Default segment length, in minutes. */
-    const val DEFAULT_SEGMENT_MINUTES = 1
+    /**
+     * Default segment length, in minutes. Longer segments mean fewer recorder re-opens,
+     * fewer directory scans and fewer uploads, which is what keeps the radio and the CPU
+     * quiet. Speech at 32 kbps makes a 30-minute segment about 7 MB.
+     */
+    const val DEFAULT_SEGMENT_MINUTES = 30
 
     /** Hard ceiling on segment length. MediaRecorder is not meant for longer runs. */
     const val MAX_SEGMENT_MINUTES = 120
@@ -21,17 +48,8 @@ object Constants {
     /** Default retention: delete recordings older than this many days. */
     const val DEFAULT_RETENTION_DAYS = 7
 
-    /**
-     * Safety floor on the number of files kept regardless of age. `0` disables it,
-     * which is the default — cleanup is driven by the retention setting the user can
-     * see, not by a hidden file count.
-     */
-    const val MAX_STORED_FILES = 0
-
-    const val UUID_PREF_KEY = "uuid"
     const val PREF_ENABLE_RECORDING = "enable_recording"
     const val PREF_RESUME_PENDING = "resume_pending"
-    const val PREF_ON_DEVICE_PROCESSING = "on_device_processing"
 
     // SharedPreferences keys shared by the activity, the service and the settings UI.
     const val PREF_SEGMENT_MINUTES = "segment_minutes"
@@ -39,6 +57,18 @@ object Constants {
     const val PREF_MEDIA_FORMAT = "media_format"
     const val PREF_TELEGRAM_TOKEN = "telegram_bot_token"
     const val PREF_TELEGRAM_CHAT_ID = "telegram_chat_id"
+
+    /**
+     * Whether uploads may use mobile data. Off by default: recordings then wait in the
+     * queue and go out as soon as an unmetered (Wi-Fi) network is available.
+     */
+    const val PREF_UPLOAD_ON_MOBILE = "upload_on_mobile_data"
+
+    /** Mono or stereo capture, see [CHANNELS_MONO]. */
+    const val PREF_AUDIO_CHANNELS = "audio_channels"
+
+    /** Completed upload rows kept in the jobs list; older ones are dropped. */
+    const val MAX_SUCCESS_JOB_ROWS = 50
 
     /**
      * Bot API base URL. Defaults to Telegram's own host; point it at a self-hosted
@@ -50,7 +80,6 @@ object Constants {
 
     // Service actions
     const val ACTION_START_SEGMENT = "com.miguelrochefort.eardrum.action.START_SEGMENT"
-    const val ACTION_STOP_SEGMENT = "com.miguelrochefort.eardrum.action.STOP_SEGMENT"
     const val ACTION_STOP_USER = "com.miguelrochefort.eardrum.action.STOP_USER"
 
     /**

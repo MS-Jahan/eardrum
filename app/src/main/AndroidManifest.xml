@@ -15,6 +15,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Lets uploads wait for an unmetered (Wi-Fi) network instead of using mobile data. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <!--
         Held for the length of each segment. Without it acquire() throws
         SecurityException and the CPU is free to sleep mid-recording.

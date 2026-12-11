@@ -47,4 +47,15 @@ class ServiceSettingsTest {
         assertEquals("1 day", Constants.retentionLabel(1))
         assertEquals("7 days", Constants.retentionLabel(7))
     }
+
+    @Test
+    fun channelSettingMapsToChannelsAndBitrate() {
+        assertEquals(1, Constants.channelCount(Constants.CHANNELS_MONO))
+        assertEquals(2, Constants.channelCount(Constants.CHANNELS_STEREO))
+        assertEquals(1, Constants.channelCount(null))
+        assertEquals(1, Constants.channelCount("surround"))
+        assertEquals(32_000, Constants.bitrateFor(stereo = false))
+        assertEquals(64_000, Constants.bitrateFor(stereo = true))
+        assertEquals(Constants.CHANNELS_MONO, Constants.DEFAULT_AUDIO_CHANNELS)
+    }
 }

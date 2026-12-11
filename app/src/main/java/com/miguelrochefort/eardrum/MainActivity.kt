@@ -11,7 +11,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import java.util.UUID
 
 /**
  * Settings screen and the only place the recorder is started from while the app
@@ -22,8 +21,6 @@ import java.util.UUID
 class MainActivity : ComponentActivity() {
 
     private var sharedPreferences: SharedPreferences? = null
-    private lateinit var sensorID: String
-
     private var enableRecording: Boolean = true
 
     private val requestPermissions =
@@ -45,6 +42,8 @@ class MainActivity : ComponentActivity() {
             // Segment length, retention, format and endpoint are read by the service
             // itself: length on the next segment, retention immediately. Poke it so a
             // shortened retention window is applied now instead of at the next segment.
+            // Turning mobile uploads on releases the queued work straight away.
+            if (key == Constants.PREF_UPLOAD_ON_MOBILE) UploadQueue.drain(this)
             if (key == Constants.PREF_SEGMENT_MINUTES ||
                 key == Constants.PREF_RETENTION_DAYS
             ) {
@@ -56,12 +55,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         sharedPreferences = PreferenceManager.getDefaultSharedPreferences(this)
         enableRecording = sharedPreferences?.getBoolean(Constants.PREF_ENABLE_RECORDING, true) ?: true
-        sensorID = getSensorID()
+        UploadQueue.install(this)
         setContent { UI().Scaffold_Main() }
     }
 
     override fun onStart() {
         super.onStart()
+        // Uploads waiting for a network are retried whenever the user opens the app.
+        UploadQueue.drain(this)
         if (!enableRecording) return
 
         // The alarm/boot path cannot legally start a microphone foreground service,
@@ -80,13 +81,6 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         sharedPreferences?.unregisterOnSharedPreferenceChangeListener(listener)
-    }
-
-    private fun getSensorID(): String {
-        val prefs = sharedPreferences ?: return UUID.randomUUID().toString()
-        return prefs.getString(Constants.UUID_PREF_KEY, null) ?: UUID.randomUUID().toString().also {
-            prefs.edit().putString(Constants.UUID_PREF_KEY, it).apply()
-        }
     }
 
     private fun requiredRuntimePermissions(): List<String> = buildList {
