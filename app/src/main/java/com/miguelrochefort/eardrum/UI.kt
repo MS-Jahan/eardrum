@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -22,7 +23,10 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,6 +37,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.distinctUntilChanged
 import me.zhanghai.compose.preference.ListPreferenceType
 import me.zhanghai.compose.preference.ProvidePreferenceLocals
 import me.zhanghai.compose.preference.listPreference
@@ -237,8 +242,23 @@ class UI {
     fun JobsPage() {
         val context = LocalContext.current
         val jobs by UploadQueue.jobs.collectAsState()
+        // Newest activity first, so the latest upload is at the top.
+        val newestFirst by remember { derivedStateOf { jobs.sortedByDescending { it.updatedAt } } }
+        // Only the first page is composed; the next page loads as the user nears the end.
+        var shown by remember { mutableIntStateOf(JOBS_PAGE_SIZE) }
+        val listState = rememberLazyListState()
 
-        LazyColumn(modifier = Modifier.fillMaxSize()) {
+        LaunchedEffect(listState) {
+            snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+                .distinctUntilChanged()
+                .collect { lastVisible ->
+                    if (lastVisible >= shown - JOBS_PREFETCH && shown < newestFirst.size) {
+                        shown = minOf(shown + JOBS_PAGE_SIZE, newestFirst.size)
+                    }
+                }
+        }
+
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             if (jobs.isEmpty()) {
                 item {
                     Text(
@@ -247,7 +267,7 @@ class UI {
                     )
                 }
             }
-            items(jobs, key = { it.id }) { job ->
+            items(newestFirst.take(shown), key = { it.id }) { job ->
                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
                     Text(
                         text = job.fileName,
@@ -285,9 +305,22 @@ class UI {
                     }
                 }
             }
+            if (newestFirst.size > shown) {
+                item {
+                    Text(
+                        text = "Loading earlier uploads… (${shown} of ${newestFirst.size})",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
         }
     }
 }
+
+/** Upload jobs shown per page, and how close to the end the next page is requested. */
+private const val JOBS_PAGE_SIZE = 30
+private const val JOBS_PREFETCH = 5
 
 /** Never show a bot token in the clear. */
 private fun mask(token: String): String = when {
